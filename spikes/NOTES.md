@@ -1,0 +1,214 @@
+# NASL Soccer netplay port — engineering log
+
+Eighth port of the engine (Baseball → Auto Racing → Football → Armor Battle →
+Utopia → Frog Bog → Bowling → **Soccer**). Scaffolded from
+`fujinet-intv-bowling` at its close-out commit. Read `PORTING.md` first; this
+file is only this cart's evidence.
+
+Cart: NASL Soccer, Mattel 1979, 4096 words at `$5000-$5FFF`.
+Assignments: symbol prefix `SC_*`, relay port **9109**, Lobby appkey **17**,
+maxplayers **2**.
+
+---
+
+## M0 — recon
+
+`tools/recon.py rom/NASLSoccer.bin`:
+
+```
+header: timer tbl $501C | start-of-game $506A | GRAM init $5358
+        $500D = $01 border ext | $500E = $00 COLOUR STACK
+        $500F-$5013 = $04 x5   (all dark green -- the pitch)
+timer:  e0 $1A71 int $8001 [EXEC music, stopped/one-shot]
+        e1 $5042 int $0001     e2 $5AB8 int $0002
+        e3 $505F int $0005     e4 $503A int $0014
+        timer arm/stop call sites: NONE
+RNG:    $594F $5BC9 $5FF0 -> X_RAND1 ($167D)
+        $58E7 $5BD1       -> X_RAND2 ($169E)
+input:  $011F @ $57F1(MVII R2) $5818(MVII R1) $5884(MVI R4)
+        $0120 @ $588A(MVI R4)
+        $0122 @ $54C2(XORI R5)          <- false positive, see below
+$035D:  one install, $50A2, value $5869
+STIC:   $5616 MVO R0,$0030   $5618 MVO R0,$0020      GRAM writes: 0
+```
+
+Cross-port position: **four game timer entries but zero arm/stop sites** — the
+second-busiest dispatcher after Frog Bog, with none of Frog Bog's or Bowling's
+shim surface. Both RNG entries are used (third port after Armor Battle and
+Frog Bog). Colour-stack display, so `src/ui/text.asm` comes from the
+Utopia/Baseball lineage, **not** from the Bowling scaffold (Bowling's header
+is `$500E = $01`, fg/bg, and it ships the Auto Racing variant).
+
+---
+
+## M2 — dis1600 confirmation
+
+`dis1600` listing regenerated with `make dis`. Findings, in the order they
+change the design.
+
+### 1. Recon false positives confirmed (classes 1 and 2)
+
+`$54C1 DECLE $03FD, $0122, $0120, $0114` and `$551D DECLE $0124, $00B8, …`
+are **data**, not instructions. No patch at `$54C2`; no `$0122`/`$0124`
+handling anywhere in the cart. The real input surface is exactly four operand
+words.
+
+### 2. Hybrid poll + dispatch, with a walking pointer
+
+`L_57E1` (called from timer entry 1) reads **both** seats through one
+incremented pointer:
+
+```
+57F0  MVII #$011F,R2        <- patch operand $57F1
+57F2  MVII #$031D,R3        ; MOB record, seat 0
+57F4  CLRR R4
+57F5  MVI@ R2,R0            ; [$011F], then [$0120] on the second pass
+…
+580D  INCR R2               ; -> $0120
+580E  ADDI #$0018,R3        ; -> $0335, seat 1's MOB record
+```
+
+So `SHADOW_CTRL`/`SHADOW_CTRL_R` **must stay consecutive** (`$8140`/`$8141`
+in the inherited `ram.asm` — they already are), and one patched immediate
+serves both seats. `$5817` is the same idiom for the restart poll. `$5883` /
+`$5889` are a direct consecutive pair inside the shared action handler,
+selected on the controller index the dispatch passes in R1 — so **this cart's
+handlers do use the controller index**, unlike Bowling's.
+
+§7.20 therefore applies from day one: `LS_PASS` needs `SHADOW_FROM_RINGS`
+alongside `UPDATE_SHADOW`, and it must be **seat-absolute** (seat 0 always
+feeds `SHADOW_CTRL`/`$031D`, seat 1 always `SHADOW_CTRL_R`/`$0335`, on both
+consoles).
+
+### 3. The cart scrolls AND installs its own ISR
+
+`L_55B6`, called from timer entry 1 at `$5046`, is a scroll engine:
+
+```
+55B7  MVII #$015D,R4        ; scroll velocity / accumulator block
+55BF  SDBD ADD@ R4,R0       ; accumulate
+55CB  MVII #$0163,R5        ; row-shift deltas
+55D3  MVO@ R3,R5            ; $0166 := 3
+55D4  MVII #$0100,R5 / SDBD MVI@ R5,R0
+55D8  MVO@ R0,R4 / SWAP / MVO@ R0,R4   ; SAVE EXEC ISR vector -> $0160/$0161
+55DB  MOVR R7,R0 / ADDI #$0013,R0
+55DE  MVO R0,$0100 / 55E1 MVO R0,$0101 ; INSTALL own body at $55EF
+55E3  EIS / MVI $0166,R2 / SARC R2,2 / BC 55E3     ; spin on the ISR
+```
+
+The installed body at `$55EF` shifts BACKTAB rows over `$031D…`, then:
+
+```
+5613  MVI $015F,R0
+5615  MVO R0,$0030          ; STIC horizontal delay  = the scroll
+5617  MVO R0,$0020          ; display enable strobe
+5619  MVII #$0160,R4 / SDBD MVI@ R4,R0
+561D  MVO R0,$0100 / 5620 MVO R0,$0101   ; restore the saved EXEC vector
+```
+
+Consequences: §7.5 (scroll is sim state; `RS_DISPLAY_RESET` must never touch
+`$0030`/`$0031`), §7.10 (`DANCE_SETTLE`, watching `$0101` for `$55`), §2.1
+(the pass is longer than 3 frames — **measure at M1, do not assume**).
+
+`$0160`/`$0161` holds a **saved interrupt vector**. The ISR body copies it
+into `$0100`/`$0101` unconditionally. It sits inside the `$015D-$01EF` CRC
+and image range by construction, so it will be transported — which makes it
+the most dangerous two bytes in the image (§7.2's class, but for a code
+pointer, past every bounds check because the *position* is legal). Clamp it
+to the EXEC default in `RS_REBASE` on both sides.
+
+### 4. Timer entry 1 calls `X_SCAN` itself — new hazard, no prior port has this
+
+```
+5042  PSHR R5 / CLRR R0 / MVO R0,$0180
+5046  JSR L_55B6            ; scroll + ISR dance
+5049  JSR L_577A
+504C  JSR L_57E1            ; the polled $011F/$0120 read
+504F  JSR L_5B48
+5052  JSR L_5BE2
+5055  JSR L_5DD5
+5058  JSR $14F1             ; <-- X_SCAN, the EXEC controller scan
+505B  JSR L_5E1D
+```
+
+`$14F1` is `X_SCAN`, confirmed against every sibling's `exec_equ.asm`. The
+scan therefore runs **twice per pass** — once here, once in the EXEC main
+loop. With the engine's stock ordering (install the real `$035D` table,
+replay, run the tick, null afterwards) the cart's own scan would dispatch
+**real local input straight into game code from inside our tick**, breaking
+isolation and desyncing on the very first press.
+
+Fix: re-null `$035D` *before* calling `SC_GAME_TICK`, not only after. This is
+safe here because the cart installs `$035D` exactly once, at `$50A1`, before
+any dispatch runs — `GAME_TBL` is the constant `$5869`. If instrumentation
+ever shows the post-tick adopt picking up a non-null table, fall back to
+Armor Battle's `NET_SCAN_WRAP` precedent and patch `$5059`/`$505A` (2 more
+words).
+
+### 5. A real quiescent point exists, and the cart supplies its own predicate
+
+`$035D` is useless as a phase read here (installed once, never changed). The
+phase lives in **`$0179`**, and `$5915` in the possession routine masks it
+with the cart's own "play is not live" mask:
+
+```
+5912  MVI  $0179,R0
+5914  SDBD
+5915  ANDI #$007B,R0
+5918  BNEQ L_599F           ; bail: free-running play is not live
+```
+
+So the §7.6 gate is `($0179 AND $007B) != 0`. (The input gate at `$57E8`
+uses the closely-related mask `$0079`.) Bit meanings to confirm on screen at
+M2b: `$02` kickoff/restart hold, `$40` period over, `$10` goal, `$01`/`$20`
+whistle, `$08` unattached to a write site yet. This is better quiescent
+coverage than Auto Racing had (none).
+
+### 6. A hard park at `$5122` — a false-PASS generator
+
+```
+511C  MVI  $0177,R0
+511E  CMP  $0178,R0         ; scores equal?
+5120  BEQ  L_5123
+5122  DECR R7               ; <-- one-instruction self-loop: FREEZE FOREVER
+```
+
+End of game with unequal scores parks the CPU permanently. Every dump is
+stable and identical, so **every CRC gate passes** with both consoles frozen.
+The det/rig/m4 verdicts must assert the parked PC is not `$5122` and that
+`$0179 != $0040` (§5.5, §7.25).
+
+### 7. §7.15 census clean
+
+No `$108F` clone, no SP reset, no cart globals in `$02F0-$031C`. Standard
+EXEC-main-loop cart apart from finding 4.
+
+### Open, to settle before `RS_PENDING` and `SCRIPT_TBL` are written
+
+1. Is the key-3 shortcut at `$58F9` (`$0179 == $0040`, `$017A != 0`,
+   `R0 == 3` → `L_512C`) **required** to leave period-over, or a shortcut?
+   Masked `$3F` disc fuzz can never press it (§7.25). Force
+   `$0179 = $0040`, `$017B = 1` and watch whether the game proceeds unaided.
+2. Which of `$0174`/`$0175` is the descending match clock (`$0174` starts
+   `$2D`)? The destination-phase assertion needs the right one.
+3. `$0179` bit 3 (`$08`) — no write site found yet.
+4. Does `$1A62` (called at `$5114`) use the R4/R5 skip-return convention? If
+   so §7.8 applies at the period boundary.
+5. Empirical seat → colour: `L_50CD` XORs `$0006` into seat 0's three MOB
+   records from `$031D` and `$0017` into seat 1's from `$0335`. Which team is
+   which on screen?
+
+### Decoding note worth recording
+
+`SARC Rx,2` flag mapping (bit0 → Carry vs bit1 → Carry) determines whether
+`$0166` is a 3-frame counter or a 2-bit field, and therefore whether the pass
+is 4 frames or 6. **Do not resolve this from the manual — the M1 two-point
+cycle sample settles it empirically**, and every delay-budget number depends
+on it.
+
+---
+
+## M1 — numbers
+
+_(pending: `$0103` pass length, measured tick rate from a two-point cycle
+sample in the built ROM, and the resulting delay budget)_
