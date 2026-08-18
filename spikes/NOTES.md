@@ -340,3 +340,82 @@ perfectly aligned pair cannot agree on every sample.
 The delay ring is therefore proven on the polled surface, which on this cart
 is the surface that matters — handler slot 0 is null, so no disc event ever
 reaches the sim through the dispatch.
+
+---
+
+## M5 — determinism: PASS
+
+```
+$ make det
+run a: parked at TRACE_DONE      (STALL_N = 0)
+run b: parked at TRACE_DONE      (STALL_N = 9 frames every 64 passes)
+run A parked at tick 1024, run B at tick 1024
+settled-state check: object table + scratch identical at park
+DETERMINISM PASS: all 256 compared ticks have identical checksums
+DEST-PHASE OK: phase $04, match clock 29:2D (from 45:00), pitch populated
+```
+
+Both runs end byte-identical:
+
+```
+phase $04 | clock 29:45 | score 0-0 | period 0 | possession $00
+scroll ($015D,$015E,$015F) = 0, 224, 1 | $0160/$0161 = $1126
+```
+
+### Correction to the M4 note: the scroll DOES move
+
+`$015E/$015F` reached `224, 1` over a full scripted run. The earlier
+observation that the scroll stayed at zero came from forced-input runs that
+were too short and too constrained. So the scroll accumulator is genuine sim
+state after all, and its place in the CRC range and image section 1 is
+load-bearing, not incidental. It is still *not* a good liveness assertion
+(it lags real play), which is why `check_dest_phase.py` keys on the match
+clock instead.
+
+### §7.21 SFX audit
+
+- **Zero `$035E` references in the entire cart** — the "grep for unwrapped
+  `$035E` before theorising" step comes back clean, so there is no RNG leak
+  path outside the five wrapped call sites.
+- **No `$0149`** — this cart does not use the EXEC sound gate, so §7.8 does
+  not apply.
+- Sound calls present: `$1A62` (`$5114`), `$19BB`, `$19AD` (×2), `$1A2F`
+  (×3), `$19A3`, `$19A8`, `$19B9`. Nothing downstream reads their outcome.
+- `make det` passes 256/256 **with a 9-frame stall injected every 64
+  passes**, which is the condition that exposed Frog Bog's leak. No leak is
+  detectable here.
+
+**Honest coverage gap:** the det run finished 0-0, so the goal → whistle →
+cheer transition was never reached, and that is precisely where a §7.21 leak
+would live if there is one. 1024 ticks covers ~15 minutes of game clock but
+the script does not reliably score. Re-check at the rig, which runs longer
+under fuzz; do not treat the SFX surface as cleared until a run actually
+scores.
+
+### §5.7 replay order — confirmed as far as this engine can express it
+
+`run_hookcheck.sh hook` and `run_hookcheck.sh virt` drive the same forced
+presses through the real dispatch and through the ring-replay path. Final
+state agrees on every cell:
+
+```
+possession 3 | clock 43:30 vs 43:28 | period 0 | score 0-0 | phase $04
+scroll 0,0,0 | $0160/$0161 = $1126
+```
+
+The only difference is 2 units of clock seconds, which is sampling jitter,
+not divergence: breakpoint-forced injection is not run-to-run deterministic
+(§7.17), so the two runs reach the dump point after slightly different
+instruction counts.
+
+A strict bit-compare is **not expressible with the current build matrix** —
+`SPIKE_SCRIPT` only feeds the rings, which only exist under `SPIKE_VIRT`, so
+there is no scripted build that drives the *real* scan. Every prior port has
+the same limitation and used the same coarse comparison. Recorded here so it
+is not mistaken for a stronger result than it is.
+
+Replay-before-the-tick is therefore kept (the §5.7 default for a new cart),
+supported by: the coarse virt==hook agreement above, and the cart's own
+ordering inside entry 1 — scroll, sprites, the polled read, then `X_SCAN` at
+`$5058` — which means the values the poll consumes are the previous scan's
+output.
