@@ -4,8 +4,8 @@ Two-player head-to-head **NASL Soccer** (Mattel, 1979) across the internet:
 two real Intellivisions, each with a FujiNet, playing the original cartridge
 in delay-based lockstep through a TCP relay.
 
-**This repo is mid-port, not finished.** See *Status* below for what is
-actually verified and what is not.
+Every automated gate passes and the hardware images are built. Two things
+still need a human at the console — see *Status* below.
 
 The original ROM is not modified in any interesting sense: 18 words of
 `$5000-$5FFF` are rewritten (the EXEC timer-table pointer, the start-of-game
@@ -79,9 +79,37 @@ Assignments: relay port **9109**, Lobby appkey **17**, maxplayers **2**.
 
 ## Status
 
+Every automated gate passes.
+
 | gate | state |
 |---|---|
 | `verify-org` | **pass** — byte-identical rebuild |
-| everything below | not yet run |
+| `verify-patch` | **pass** — 18 declared sites, 18 changed |
+| `check-7000` | **pass** — no segment maps `$7000` |
+| `run_hookcheck.sh hook` / `virt` | **pass** — kickoff → live play, clock running, all four countdowns in range, both teams' polled input reaching the sim, ISR dance clean |
+| `lagcheck` | **pass** — input lands in game state exactly 20 ticks later (peak 42% vs 7% baseline) |
+| `det` | **pass** — 256/256 ticks identical with a 9-frame stall injected, destination phase asserted |
+| `echo-test` | **pass** — 100 clean rounds |
+| `lobby` | **pass** — both host and guest |
+| `rig` | **pass** — 2 consoles, 24 CRC rounds, 0 mismatches, all DIAG zero |
+| `m4` | **pass** — fault detected and repaired; both the quiescent branch (`QUIESCE=1`) and the cap branch exercised |
+| `peerleft` | **pass** — clean and timeout branches |
+| `rom` | built — `N:TCP://fujinet.online:9109/` |
 
-Nothing else should be assumed working yet.
+### What is NOT proven
+
+Two things need a human at the console, and neither should be assumed:
+
+1. **Hardware play.** No two-PiRTO-II session has been run. The images
+   exist and every emulated gate is green, but that is not the same thing.
+2. **The goal / whistle / cheer path has never executed.** No automated run
+   has ever scored — `det` and both rig runs finished 0-0, driving blindly
+   toward a goal for 2.5 game-minutes did not score, and forcing the phase
+   cell synthetically just deadlocks the state machine. The §7.21 sound-leak
+   *mechanism* cannot recur here (this cart contains zero `$035E`
+   references and no `$0149` gate) and `det` is clean under stall injection,
+   but the sequence itself is unobserved. Watch it first in real play.
+
+Also worth one look: the seat→team colours (yellow for seat 0, white for
+seat 1) were derived from the cart's own init constants and the live MOB
+registers, not from a manual — no NASL Soccer manual was available.

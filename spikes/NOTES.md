@@ -513,9 +513,34 @@ shadow collapsed so the players do not float over the message.
 
 ### Still open
 
-- **The goal/whistle/cheer transition has never been reached** in any
-  automated run — det finished 0-0 and so did both rig runs. That is exactly
-  where a §7.21 SFX leak would live if one exists. The static audit is clean
-  (zero `$035E` references anywhere in the cart, no `$0149` gate) and det
-  passes under stall injection, but the surface is **not** cleared.
-- Seat→colour needs one human confirmation on screen.
+**The goal / whistle / cheer transition has never been reached** in any
+automated run. det finished 0-0, both rig runs finished 0-0, and two
+deliberate attempts to reach it failed:
+
+1. *Play for it.* Drove seat 0 hard toward one goal with periodic shoot
+   buttons for ~2.5 minutes of game clock. Score stayed 0-0 and `$0173`
+   (possession) stayed at 3 the entire time — seat 0 never got the ball, so
+   the shots were no-ops. Scoring in this game needs actual skilled play,
+   not a blind direction stream.
+2. *Force the phase.* Poking `$0179 = $0010` (goal) from the kickoff hold
+   parks the machine there permanently: the phase never advances and the
+   clock never starts. `$10` is only meaningful as a transition *out of*
+   live play, so a synthetic poke is not a valid way to exercise the path.
+
+What this does and does not mean:
+
+- The §7.21 *mechanism* Frog Bog found cannot recur here. That leak was the
+  EXEC sound engine churning the shared LFSR at `$035E` from ISR context
+  while a game path read it. **This cart contains zero `$035E` references**,
+  so there is nothing to read. There is also no `$0149` sound gate (§7.8).
+- Timing perturbation is separately covered: `make det` is clean with a
+  9-frame stall injected every 64 passes, which is a far larger disturbance
+  than a sound effect.
+- What remains genuinely unproven is that the goal → whistle → kickoff
+  sequence itself runs correctly under the virtualized dispatcher. Nothing
+  in the static picture suggests it would not — there are no timer-API calls
+  anywhere in the cart, so the goal path cannot arm or stop an entry behind
+  our backs — but it has not been observed.
+
+**Treat this as the first thing to watch in human play**, alongside the
+seat→colour confirmation. Both are `make run-hook` / hardware items.

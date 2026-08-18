@@ -67,7 +67,16 @@ and the parked PC is not `$5122`.
 
 Gate ladder (each must pass before the next): verify-org → verify-patch →
 run_hookcheck.sh hook|virt → lagcheck → det (+ dest-phase) → echo-test →
-bbnet_client_sim.py → lobby → rig → m4 → peerleft → hardware.
+bbnet_client_sim.py → lobby → rig → m4 (run BOTH plain and QUIESCE=1) →
+peerleft → hardware.  Everything through peerleft is green; hardware play
+and the goal/whistle path are unproven — see README's "What is NOT proven"
+and spikes/NOTES.md before claiming otherwise.
+
+`make m4` alone reports the CAP, not the quiescent gate, and that is
+correct: under fuzz nobody scores, so $0179 never shows a dead-ball bit.
+`QUIESCE=1 make m4` forces the host's phase to the kickoff hold after the
+fault and requires RS_GATE=1, which is the only automated test that
+executes the quiescent branch at all.
 
 Assignments: production port 9109, FujiNet Lobby appkey 17, maxplayers 2.
 The server (`server/intv_relay_server.py`) is protocol v2 (seat-tagged,

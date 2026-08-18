@@ -17,14 +17,21 @@ engine + turn arbiter for N players and turn-based carts), §7.24 (use
 the EXACT EXEC countdown-reload semantics — fire on ==0, reload full —
 when the virtualized entries pace gameplay-visible motion), and a
 sharpened §5.5 form (a keypad-free fuzz can park a prompt-driven cart
-in registration forever while every CRC gate "passes").  Almost none of
+in registration forever while every CRC gate "passes"); and updated again
+in this repo by the NASL Soccer port with §7.26 (a cart may call X_SCAN
+from inside its own timer entry, so $035D must be nulled BEFORE the game
+tick as well as after), §7.27 (a transported cell can be a CODE POINTER —
+clamp it), §7.28 (measure the wall tick rate: an ISR dance can steal a
+frame the EXEC never counts) and §7.29 (when the quiescent point is
+unreachable under fuzz, test the gate deliberately rather than accepting
+the cap as evidence).  Almost none of
 it is about any one cart. This
 document separates the part that transfers — the engine,
 the server, the test rig, and the expensive lessons — from the part that
 has to be re-derived for each new cart, and gives the procedure for
 re-deriving it.
 
-Target audience: you, six months from now, starting the seventh port.
+Target audience: you, six months from now, starting the ninth port.
 
 Everything here is verified against real ROMs and live runs. Where a number
 came from a measurement, the measurement is shown, because two of the worst
@@ -162,19 +169,19 @@ It answers, per cart:
 
 ### What recon says about the ported carts (and Boxing, the obvious next)
 
-| | Baseball (done) | NFL Football (done) | Auto Racing (done) | Armor Battle (done) | Utopia (done) | Frog Bog (done) | Boxing |
-|---|---|---|---|---|---|---|---|
-| timer table | `$501C` | `$5026` | `$5029` | `$5050` | `$501C` | `$501C` | `$501C` |
-| start-of-game | `$5034` | `$5075` | `$5037` | `$505A` | `$504C` | `$5991` | `$5053` |
-| game entries / interval | `$5048` / 2 | `$5034` / 1, `$56EF` / 15 | `$511E` / 1, `$51B7` / 15 | `$554E` / 1 | `$51A3` / 1 | **`$5D89`/`$5572` / 1, `$5DE3` / 60, `$5DAA` / 600, `$529A` / 15 (5 entries, most of any port)** | `$51F0`,`$5A0F`,`$57AB` / 1, `$52F2`,`$5297` / 16 |
-| **tick rate** | **10 Hz (100 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** |
-| RNG sites to wrap | 5 | 3 | 4 | **9 (+1 stir left volatile)** | 15 (all X_RAND2) | 9 (6× X_RAND1 + 3× X_RAND2 — 2nd port needing both) | 8 |
-| `$035D` phase installs | 7 | 1 | 1 | 4 (3 tables, one EXEC-resident: `$1906`) | 2 (`$5125`, `$1906`) + the EXEC number entry's own | 2 (`$55A6` live table, `$1906` EXEC null — both installed once, tail of `.START`) | 3 |
-| `$011F`/`$0120` reads found | 2 | 1 | 0 | 1 (both seats via `[$011F+player]`) | **0 (true dispatch-only)** | 1 (both seats via `[$011F+player]`, Armor Battle's hybrid shape) | 0 |
-| timer arm/stop calls | 1 (`$181E`) | 0 | 0 | **3** (`$1838`/`$1844`, stale absolute entry addr → shims) | 0 | **6** (across 3 entries — largest shim surface of any port) | 5 (`$1838`/`$1844`) |
-| STIC writes | **0** | 3 (incl. `$0030`) | **7** (incl. `$0030`/`$0031`) | **0** (recon's 1 hit = class-1 false positive) | **0** | **0** (2 recon hits, both class-1 `SDBD`-prefix false positives) | 1 (`$0020`) |
-| display mode (`$500E`) | 0 colour stack | 0 colour stack | **1 fg/bg** | 0 colour stack | 0 colour stack | **1 fg/bg** | 0 colour stack |
-| main loop | EXEC | EXEC | EXEC | **cart clone during battle (§7.15)** | EXEC | EXEC | EXEC (verify!) |
+| | Baseball (done) | NFL Football (done) | Auto Racing (done) | Armor Battle (done) | Utopia (done) | Frog Bog (done) | Boxing | NASL Soccer (done) |
+|---|---|---|---|---|---|---|---|---|
+| timer table | `$501C` | `$5026` | `$5029` | `$5050` | `$501C` | `$501C` | `$501C` | `$501C` |
+| start-of-game | `$5034` | `$5075` | `$5037` | `$505A` | `$504C` | `$5991` | `$5053` | `$506A` |
+| game entries / interval | `$5048` / 2 | `$5034` / 1, `$56EF` / 15 | `$511E` / 1, `$51B7` / 15 | `$554E` / 1 | `$51A3` / 1 | **`$5D89`/`$5572` / 1, `$5DE3` / 60, `$5DAA` / 600, `$529A` / 15 (5 entries, most of any port)** | `$51F0`,`$5A0F`,`$57AB` / 1, `$52F2`,`$5297` / 16 | `$5042` / 1, `$5AB8` / 2, `$505F` / 5, `$503A` / 20 |
+| **tick rate** | **10 Hz (100 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **20 Hz (50 ms)** | **MEASURED 14.97 Hz (66.8 ms) — header implies 20 Hz; see §7.28** |
+| RNG sites to wrap | 5 | 3 | 4 | **9 (+1 stir left volatile)** | 15 (all X_RAND2) | 9 (6× X_RAND1 + 3× X_RAND2 — 2nd port needing both) | 8 | 5 (3× X_RAND1 + 2× X_RAND2 — 3rd port needing both) |
+| `$035D` phase installs | 7 | 1 | 1 | 4 (3 tables, one EXEC-resident: `$1906`) | 2 (`$5125`, `$1906`) + the EXEC number entry's own | 2 (`$55A6` live table, `$1906` EXEC null — both installed once, tail of `.START`) | 3 | **1 (`$5869`, installed once at `$50A1`, NEVER changed — no phase readable off the table at all)** |
+| `$011F`/`$0120` reads found | 2 | 1 | 0 | 1 (both seats via `[$011F+player]`) | **0 (true dispatch-only)** | 1 (both seats via `[$011F+player]`, Armor Battle's hybrid shape) | 0 | **4 (2 walking-pointer setups + 1 direct pair — most of any port)** |
+| timer arm/stop calls | 1 (`$181E`) | 0 | 0 | **3** (`$1838`/`$1844`, stale absolute entry addr → shims) | 0 | **6** (across 3 entries — largest shim surface of any port) | 5 (`$1838`/`$1844`) | **0** |
+| STIC writes | **0** | 3 (incl. `$0030`) | **7** (incl. `$0030`/`$0031`) | **0** (recon's 1 hit = class-1 false positive) | **0** | **0** (2 recon hits, both class-1 `SDBD`-prefix false positives) | 1 (`$0020`) | 2 (`$0030` scroll + `$0020`) |
+| display mode (`$500E`) | 0 colour stack | 0 colour stack | **1 fg/bg** | 0 colour stack | 0 colour stack | **1 fg/bg** | 0 colour stack | 0 colour stack |
+| main loop | EXEC | EXEC | EXEC | **cart clone during battle (§7.15)** | EXEC | EXEC | EXEC (verify!) | EXEC — **but entry 1 calls `X_SCAN` itself (§7.26)** |
 
 Utopia turned out to be the cleanest of the five: one always-armed timer
 entry, no shims, no scan wrapper, no game ISR, dispatch-only input, and
@@ -757,6 +764,131 @@ the output.  Beyond det's destination-phase assertion (§5.5), put the
 same assertion in the RIG and M4 verdicts — any multi-console gate can
 park in a prompt exactly as identically as a det pair can.
 
+### 7.26 A cart may call `X_SCAN` from inside its own timer entry
+
+Every port before Soccer assumed the EXEC main loop is the only thing
+that runs the controller scan, so nulling `$035D` *after* the game tick
+was enough: between our null and the next dispatch, the only scan was
+the EXEC's, and it dispatched into the null table.
+
+NASL Soccer's 20 Hz entry ends with `JSR R5,$14F1` at `$5058` — it calls
+`X_SCAN` itself. The scan therefore runs **twice per pass**, and one of
+those runs is *inside our tick*, after we installed the real handler
+table for replay. Real local input would have been dispatched straight
+into game code from within the tick, desyncing on the very first press,
+while every single-console gate stayed green.
+
+The fix is one extra adopt-and-null immediately before the game tick:
+
+```
+        ... LS_VDISPATCH seat 0, seat 1 ...
+        JSR     R5,     LS_TBL_ADOPT
+        MVII    #NET_NULL_TBL+4, R0
+        MVO     R0,     $35D
+        JSR     R5,     SC_GAME_TICK        ; cart's own X_SCAN is now inert
+```
+
+This is only safe when the cart's own `$035D` installs are known — here
+there is exactly one, at `$50A1`, before any dispatch runs, so `GAME_TBL`
+is a constant and nulling early cannot lose a table the cart wanted. If a
+cart installs tables from inside tick code, use Armor Battle's
+`NET_SCAN_WRAP` instead and patch the `JSR` operand.
+
+**Add to recon**: grep the disassembly for `$14F1` before writing the
+dispatcher. It costs one command and it is invisible in every other way.
+
+### 7.27 A transported cell can be a CODE POINTER — clamp it
+
+§7.2 says a wire value must never index a memory writer. Soccer produced
+the nastier form: a wire value that *becomes a code pointer*, at a
+perfectly legal image position.
+
+The cart's scroll routine saves the live interrupt vector to `$0160/$0161`
+before installing its own ISR body, and the body copies that pair back
+into `$0100/$0101` unconditionally. `$0160` sits inside `$015D-$01EF`,
+which is image section 1 — so it is serialized, transported and applied
+like any other game byte. Every bounds check in the applier passes,
+because the position *is* legal. One corrupted byte and the next tick
+installs an arbitrary address as the frame interrupt handler.
+
+Excluding it would have forced an `IMG_*` layout change and the §7.16
+bounds sweep for no benefit, since the value is `$1126` in every healthy
+state. So: keep it in the image and the CRC, and clamp it on both sides
+in `RS_REBASE` (symmetric, so still CRC-neutral):
+
+```
+RS_CLAMP_ISR:
+        DIS
+        MVII    #EXEC_ISR_DEF AND $FF, R0
+        MVO     R0,     SC_ISR_SAVE
+        MVO     R0,     $100
+        MVII    #EXEC_ISR_DEF SHR 8, R0
+        MVO     R0,     SC_ISR_SAVE+1
+        MVO     R0,     $101
+        EIS
+        MOVR    R5,     R7
+```
+
+**Generalize the audit**: after fixing the image layout, walk section 1
+and ask of each cell not "is this sim state?" but "what does the cart DO
+with this value?" Anything the cart loads into `$0100/$0101`, `$035D`, a
+`JSR` target or an index register needs a clamp, not just a bound.
+
+### 7.28 Measure the WALL tick rate — an ISR dance can steal a frame
+
+§2.1 says the pass is 3 frames, not 1, and §2.2 gives tick rate =
+20 Hz ÷ interval. Soccer's header says interval 1, `$0103` reads 3, and
+both are true — yet the measured tick is **59,736 cycles = exactly 4.000
+NTSC frames = 66.8 ms = 14.97 Hz**, a third slower than the arithmetic.
+
+The cause is the cart's scroll dance: it installs its own ISR body every
+tick and spins waiting for it, and *that body does not decrement `$0102`*.
+One whole frame per pass is therefore invisible to the EXEC's own pass
+accounting. `$0103` is not lying; it is measuring something narrower than
+wall time.
+
+Consequences: the delay budget is 33% more expensive than the header
+implies (`d=3` costs ~200 ms here, not 150 ms), and every "ticks per
+second" figure in a test script is wrong by the same factor.
+
+**Rule**: on any cart that writes `$0100`/`$0101`, take the two-point
+cycle sample at `MASTER_TICK` in the built ROM and derive `d` from that,
+never from the header. The measurement is four lines of debugger script:
+
+```
+b <MASTER_TICK>
+r 10000000     (x8, reading the cycle count at each breakpoint hit)
+```
+
+A useful side effect: the measurement also settles questions about the
+dance's *length* without decoding flag semantics. Soccer's spin waits on
+a cell that could have been a 3-frame counter or a 2-bit field; a counter
+would have made the pass 6 frames. It measured 4, so it is a field.
+
+### 7.29 If the quiescent point is unreachable under fuzz, test it on purpose
+
+§7.6 gates the resync push on a dead-ball moment, and §8's step-8 gate
+says the m4 report should show the push firing there rather than at the
+cap. On Soccer the first m4 run reported the **cap** — and that was
+correct behaviour, not a bug: under masked fuzz nobody ever scores, so
+the phase cell sits at "live play" for the entire run and no dead-ball
+bit is ever set.
+
+The trap is accepting that as a pass. It leaves the entire quiescent
+branch of `RS_PENDING` unexecuted by any automated test, forever, on a
+cart where real play would take that branch constantly.
+
+The fix is a deliberate mode, not a longer run: `QUIESCE=1` in
+`run_m4.sh` forces the host's phase cell to a dead-ball value two seconds
+after the fault, and the verdict then *requires* `RS_GATE == 1`. Both
+branches get proven, and the ordinary run still reports honestly which
+one it took.
+
+**Generalize**: any gate whose interesting branch depends on game state
+that fuzz cannot produce needs a forced variant. Ask, for each branch you
+added: what would make this execute, and can fuzz ever do it? If not,
+write the forcing mode at the same time as the branch.
+
 ### 7.18 Known, not yet acted on
 
 - **Nagle is on for `N:TCP` sockets.** `NetworkProtocolTCP::open_client_connection`
@@ -929,6 +1061,14 @@ Each step has a gate that must pass before the next one is worth starting.
 [ ] multi-console gate verdicts assert the destination phase too (7.25)
 [ ] N-player: seat-tagged frames, per-seat rings/watermarks, broadcast
     resync with all-rebase, turn arbiter for turn-based carts (7.23)
+[ ] grep the cart for $14F1: a timer entry that calls X_SCAN itself needs
+    $035D nulled BEFORE the tick as well as after (7.26)
+[ ] every transported cell audited for what the cart DOES with it, not
+    just bounded -- code pointers need a clamp (7.27)
+[ ] wall tick rate MEASURED at MASTER_TICK on any cart that writes
+    $0100/$0101; d derived from that, never from the header (7.28)
+[ ] every gate branch that fuzz cannot reach has a forcing mode, written
+    at the same time as the branch (7.29)
 ```
 
 ## 10. Where the detail lives
