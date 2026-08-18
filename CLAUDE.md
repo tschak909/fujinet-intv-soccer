@@ -61,9 +61,16 @@ gate agree while nothing happens (§5.5, §7.25):
   masked `$3F` disc fuzz can never produce.
 
 Verdicts for `det`, `rig` and `m4` all assert the destination phase, not just
-checksums: the scroll accumulator `$015E`/`$015F` must have moved from its
-boot value (nothing else on this cart scrolls the pitch), `$0179 != $0040`,
-and the parked PC is not `$5122`.
+checksums: the **match clock** `$0174`/`$0175` must have left 45:00,
+`$0179` is neither `$02` (kickoff hold) nor `$40` (period over), and the
+parked PC is not `$5122`.
+
+The clock is the assertion because it only advances while `$0179 == $0004`,
+so "it moved" means real play actually ran. Two tempting alternatives are
+both wrong here and were tried: `$0179` releases the kickoff hold on its own
+timer at tick 45 regardless of input, and the scroll accumulator lags real
+play badly enough to read as zero through a short run. `GAME_TBL` is useless
+too — it is the constant `$5869`.
 
 Gate ladder (each must pass before the next): verify-org → verify-patch →
 run_hookcheck.sh hook|virt → lagcheck → det (+ dest-phase) → echo-test →
