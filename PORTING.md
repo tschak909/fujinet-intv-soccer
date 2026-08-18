@@ -314,7 +314,11 @@ candidate that hand-decoding the raw words exposed:
 - `src/ui/text.asm` — BACKTAB text. **Two variants exist**, keyed to header
   `$500E`: the Baseball original for colour-stack carts, the Auto Racing
   rewrite for foreground/background carts. Copy the one matching your cart.
-- `server/bbnet_server.py` — relay + matchmaking; game-agnostic
+- `server/intv_relay_server.py` — relay + matchmaking; game-agnostic. (Older
+  trees call this `bbnet_server.py`; `session.asm`'s bounds comment still does.)
+  Copy `server/c/` too if you want the C relay — it is parameterised by
+  `--max-seats`, so it is genuinely one binary for every v2 port rather than a
+  ninth copy. `tools/server_diff.py` is what keeps the two honest.
 - `tools/dump_rom.py`, `tools/check_patch.py`, `tools/recon.py`
 - `test/` — the whole rig (two fujinet-pc instances + server + two jzIntv)
 

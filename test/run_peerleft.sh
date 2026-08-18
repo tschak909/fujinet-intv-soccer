@@ -12,6 +12,7 @@
 #                      session open -> survivors notice by themselves
 #                      ("CONNECTION LOST")
 set -e
+. "$(dirname "$0")/serverlib.sh"
 BUILD=build
 RIG="$BUILD/rig"
 JZINTV="${JZINTV:-$HOME/Workspace/jzintv-20200712-src/bin/jzintv}"
@@ -39,7 +40,7 @@ while [ "$i" -le "$PLAYERS" ]; do
     eval "FN$i=\$!"
     i=$((i+1))
 done
-python3 server/intv_relay_server.py --port 9109 --auto-go "$PLAYERS" \
+( relay_server --port 9109 --auto-go "$PLAYERS" ) \
     > "$RIG/pl_server.log" 2>&1 &
 SRV=$!
 trap 'pkill -f "fujinet -u 127.0.0.1:1808" 2>/dev/null; kill $SRV 2>/dev/null || true' EXIT

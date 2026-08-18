@@ -544,3 +544,104 @@ What this does and does not mean:
 
 **Treat this as the first thing to watch in human play**, alongside the
 seat→colour confirmation. Both are `make run-hook` / hardware items.
+
+---
+
+## The C relay (server/c/)
+
+A second implementation of the protocol-v2 relay, in C, game-agnostic via
+`--max-seats`. The Python stays canonical; this is held to it by
+`tools/server_diff.py`.
+
+**Motive, stated honestly.** The shared host runs one relay process per game
+on ports 9100-9109. Measured under 32 idle lobby clients plus one live match
+pumping INPUT+CRC at 20 Hz (`test/run_soak.sh`, 90 s):
+
+| | RSS start | RSS end | high-water | growth |
+|---|---|---|---|---|
+| `intv_relay_server.py` | 27048 K | 27056 K | 27056 K | +4 K |
+| `server/c/intv-relay` | 2896 K | 2896 K | 2896 K | +0 K |
+
+9.3x, 23.6 MB per relay, ~236 MB across the fleet. Throughput and latency are
+**not** improved and the README says so: two consoles trading 7-byte frames at
+~20 Hz is under 300 frames/second, which is a rounding error in either
+language. The binary links only libc and pthreads — the Lobby POST is
+hand-rolled plain HTTP to the Go server's `:8080` (the same approach as
+`servers/examples/two-players/src/lobby-update.c`), so there is no TLS and no
+dependency to install on the host.
+
+**A real defect found and fixed.** `intv_relay_server.py:333-348` has no
+partial-frame guard — no `if len(client.rx) < need: return`. Every pre-v2
+sibling has one (`fujinet-intv-armor-battle/server/intv_relay_server.py:258`);
+the v2 room rewrite dropped it. `tools/server_diff.py --scenario framing`
+demonstrates the consequence: a single PING frame written one byte at a time
+with 20 ms gaps produces, on the Python,
+
+```
+log ERROR unexpected error serving <ALICE>
+log INFO  drop <ALICE>: internal protocol error
+```
+
+and the connection dies. `body[0]` raises `IndexError` when only the length
+byte has arrived; that is not a `ProtocolError`, so it escapes to the event
+loop's bare `except Exception`. The same scenario is handled correctly by the
+C. Most likely to bite in production on the 99-byte STATE chunks during
+resync, which are the largest frames on the wire. **The Python is still the
+reference and this is still unfixed there** — the differential reports the
+divergence rather than failing on it (`--strict` flips that).
+
+**Two stale gates repaired on the way.** `tools/bbnet_client_sim.py` and
+`tools/test_lobby_pub.py` were byte-identical copies of Bowling's 4-seat
+versions and both failed against this game — the first asserting a forming-room
+status of 2 where a full 2-seat room returns `$82`, the second asserting
+`maxplayers == 4` against a server that hardcodes 2. Both are now parameterised
+by `SEATS`/`SERVER`. `bbnet_client_sim.py` was already listed on CLAUDE.md's
+gate ladder while red.
+
+**Evidence.**
+
+| gate | result |
+|---|---|
+| `make -C server/c strict` | clean at `-Wall -Wextra -Wshadow -Wvla -Wpointer-arith -Werror` |
+| `make -C server/c asan` + full differential | no ASan/UBSan/LSan reports |
+| `server_diff` roster / rooms / start / relay / drops | **byte-identical**, 40 / 26 / 23 / 107 / 53 records |
+| `server_diff` framing | diverges — the documented Python defect above |
+| `server_diff` limits | multiset-identical (19 records; accept-vs-read order is racy by nature in both) |
+| `SEATS=2 SERVER=py bbnet_client_sim.py` | PASS (the gate that was red) |
+| `SEATS=2 SERVER=c bbnet_client_sim.py` | PASS |
+| `SEATS=4 SERVER=c bbnet_client_sim.py` | PASS — one build covers Bowling's shape |
+| `SERVER=py` / `SERVER=c test_lobby_pub.py` | PASS; the C body is byte-identical to `json.dumps` |
+| `test/run_soak.sh` | PASS, table above |
+| `make rig SERVER=c` | PASS — tick 1629/1633, clock 27:2C, phase `$04`, DIAG all zero, 24 CRC rounds, 0 mismatches |
+| `make m4 SERVER=c` | PASS — mismatches=2, crc-ok-lines=6, recovered; cap branch (expired at 60 ticks, pushed mid-motion) |
+| `QUIESCE=1 make m4 SERVER=c` | PASS — dead-ball branch fired after 1 tick, phase `$02`, mismatches=1, recovered |
+| `LEAVE_MODE=clean make peerleft SERVER=c` | PASS — "PLAYER LEFT" + name, DIAG zero |
+| `LEAVE_MODE=timeout make peerleft SERVER=c` | PASS — "CONNECTION LOST" (the console's own gate, not the server's PEER_LEFT) |
+| `make lobby SERVER=c` | PASS — host and guest; GO started seat=0 count=2 |
+| the same five with `SERVER=py` | PASS — identical verdicts, so `test/serverlib.sh` changed nothing |
+| `RELAY=py` vs `RELAY=c server/run_production.sh` | registration bodies byte-identical with real defaults (appkey 17, `TCP://fujinet.online:9109/`) |
+
+**Traps that cost time, for the next port.**
+
+- `by_name` must be an insertion-ordered array, never a hash. `on_list` slices
+  the first 8 entries, so Python's dict order *is* the lobby a console
+  displays, and three operations have three different order semantics
+  (append on a new key, keep-position on an existing key, preserve-order on
+  delete). No console gate would attribute a scrambled lobby to the server;
+  `server_diff` scenario `roster` exists solely to catch it.
+- The epoll tag must carry a generation counter. A client can be dropped and
+  its slot reused by an `accept()` *inside the same `epoll_wait` batch*;
+  Python is immune by object identity and C is not. The `dead` flag alone is
+  not sufficient, and neither is the generation alone.
+- `log_crc` must insert **before** evicting, and the evicted row can be the
+  one just touched — Python's local `entry` reference survives the `pop`, so
+  the completion check still runs against it.
+- Four log lines take a `%r` *before* the state change it describes
+  (`rename` shows the old name; `join:` shows the room including the joiner;
+  `dissolved (host left)` shows the room with the host already removed).
+  Reproduce them deliberately or the transcripts diverge.
+- The differential harness must sync after **every** connect. Two connects in
+  flight at once make the interleaving of `accept()` against the first
+  client's readable data genuinely timing-dependent in both implementations —
+  that is a harness race, not a server difference, and it cost one false FAIL
+  before being cornered.

@@ -13,10 +13,37 @@
 # Everything defaults correctly for this game -- a bare run is a correct
 # production start.  Never run this against a test/rig setup; local rigs
 # must stay unregistered (make rig forces 127.0.0.1 and no --lobby-enabled).
+#
+# RELAY=py (default) runs the reference Python server; RELAY=c runs the C
+# port in server/c/ (build it with `make -C server/c`).  The two are held to
+# byte-for-byte equality by tools/server_diff.py.  Note that the C build talks
+# to the Lobby's plain HTTP port -- it defaults to http://fujinet.online:8080
+# rather than the TLS proxy the Python uses, so if you set LOBBY_URL, set it
+# to an http:// URL.
 set -e
 cd "$(dirname "$0")/.."
 
-exec python3 server/intv_relay_server.py \
+relay() {
+    case "${RELAY:-py}" in
+    py)
+        exec python3 server/intv_relay_server.py "$@"
+        ;;
+    c)
+        [ -x server/c/intv-relay ] || {
+            echo "RELAY=c: server/c/intv-relay is not built -- run" >&2
+            echo "  make -C server/c" >&2
+            exit 1
+        }
+        exec server/c/intv-relay --max-seats "${MAX_SEATS:-2}" "$@"
+        ;;
+    *)
+        echo "RELAY must be 'py' or 'c' (got '$RELAY')" >&2
+        exit 1
+        ;;
+    esac
+}
+
+relay \
     --port "${PORT:-9109}" \
     --lobby-enabled \
     ${LOBBY_URL:+--lobby-url "$LOBBY_URL"} \

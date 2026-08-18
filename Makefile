@@ -18,7 +18,8 @@ HEADLESS := SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
 
 JZFLAGS  := -e $(EXEC) -g $(GROM) -z 6
 
-.PHONY: all verify-org run-org clean lobby rig peerleft m4 recon
+.PHONY: all verify-org run-org clean lobby rig peerleft m4 recon \
+        relay-c server-diff
 
 all: verify-org
 
@@ -198,35 +199,54 @@ rom-hud: $(BUILD)/$(GAME)_nethud.bin
 # here and main_net3/4.asm do not exist.
 PLAYERS  := 2
 RIG_BINS := $(BUILD)/$(GAME)_net1.bin $(BUILD)/$(GAME)_net2.bin
-rig:
+
+# Which relay the gates run against.  py (default) is server/intv_relay_server.py,
+# the canonical reference; c is the port in server/c/, which tools/server_diff.py
+# holds to byte-for-byte equality with it.  `make rig SERVER=c` builds it first.
+SERVER   ?= py
+RELAY_C  := server/c/intv-relay
+RELAY_DEP = $(if $(filter c,$(SERVER)),relay-c,)
+
+$(RELAY_C): server/c/src/intv-relay.c server/c/src/lobby.c server/c/src/lobby.h \
+            server/c/Makefile
+	$(MAKE) -C server/c
+
+relay-c: $(RELAY_C)
+
+# The differential gate: both servers driven through identical scripted
+# scenarios, every received frame and log line compared byte for byte.
+server-diff: $(RELAY_C)
+	$(PYTHON) tools/server_diff.py
+
+rig: $(RELAY_DEP)
 	$(MAKE) SRV_HOST=127.0.0.1 SRV_PORT=9109 $(RIG_BINS)
 	$(MAKE) check-7000
-	PLAYERS=$(PLAYERS) test/run_rig.sh
+	PLAYERS=$(PLAYERS) SERVER=$(SERVER) test/run_rig.sh
 
 # Peer-left screen: the rig, with console 2 walking out mid-game.  The verdict
 # decodes console 1's BACKTAB back into text.  LEAVE_MODE=timeout kills only
 # the emulator (fujinet-pc holds the socket open) to exercise the
 # "CONNECTION LOST" path instead of the server's PEER_LEFT.
 # LEAVER=n, LEAVE_MODE=clean|timeout
-peerleft:
+peerleft: $(RELAY_DEP)
 	$(MAKE) SRV_HOST=127.0.0.1 SRV_PORT=9109 $(RIG_BINS)
 	$(MAKE) check-7000
-	PLAYERS=$(PLAYERS) test/run_peerleft.sh
+	PLAYERS=$(PLAYERS) SERVER=$(SERVER) test/run_peerleft.sh
 
 # Lobby/matchmaking UI: one interactive console against parked players, two of
 # them already in a match.  Drives the menu from the debugger and
 # decodes the BACKTAB (text + colour) after each keypress.
-lobby:
+lobby: $(RELAY_DEP)
 	$(MAKE) SRV_HOST=127.0.0.1 SRV_PORT=9109 $(BUILD)/$(GAME)_net.bin
-	test/run_lobby.sh
+	SERVER=$(SERVER) test/run_lobby.sh
 
 # Desync recovery: fault-inject console 2, watch the whole room
 # re-baseline together (the host's STATE push is a broadcast).  Reports
 # whether the deferred push fired at the quiescent point or hit RS_PEND_MAX.
-m4:
+m4: $(RELAY_DEP)
 	$(MAKE) SRV_HOST=127.0.0.1 SRV_PORT=9109 $(RIG_BINS)
 	$(MAKE) check-7000
-	PLAYERS=$(PLAYERS) test/run_m4.sh
+	PLAYERS=$(PLAYERS) SERVER=$(SERVER) test/run_m4.sh
 
 run-net1: net
 	$(JZINTV) $(JZFLAGS) --fujinet=localhost:9995 $(BUILD)/$(GAME)_net.bin

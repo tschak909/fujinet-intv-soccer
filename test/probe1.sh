@@ -2,6 +2,7 @@
 # Single-console session probe: fn1 + relay + one net console; dumps two
 # BACKTAB snapshots so the session screen sequence is visible.
 set -e
+. "$(dirname "$0")/serverlib.sh"
 cd "$(dirname "$0")/.."
 BUILD=build
 RIG=$BUILD/rig
@@ -10,7 +11,7 @@ pkill -f 'fujinet -u 127.0.0.1:1808' 2>/dev/null || true
 sleep 0.5
 ( cd "$RIG/fn1" && exec ./fujinet -u 127.0.0.1:18081 ) > "$RIG/fn1.log" 2>&1 &
 FN1=$!
-python3 server/intv_relay_server.py --port 9109 > "$RIG/srv1.log" 2>&1 &
+( relay_server --port 9109 ) > "$RIG/srv1.log" 2>&1 &
 SRV=$!
 trap 'kill $FN1 $SRV 2>/dev/null || true' EXIT
 sleep 2

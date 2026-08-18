@@ -3,11 +3,12 @@
 # live fujinet-pc BOIP) + relay server + scripted ghost opponent.
 # The ghost JOINs the console, so no controller input is needed.
 set -e
+. "$(dirname "$0")/serverlib.sh"
 BUILD=build
 JZINTV="${JZINTV:-$HOME/Workspace/jzintv-20200712-src/bin/jzintv}"
 FN_BOIP="${FN_BOIP:-localhost:9995}"
 
-python3 server/intv_relay_server.py --port 9107 > "$BUILD/m2_server.log" 2>&1 &
+( relay_server --port 9107 ) > "$BUILD/m2_server.log" 2>&1 &
 SRV=$!
 sleep 0.5
 python3 tools/ghost_peer.py --port 9107 --want-ticks 300 \

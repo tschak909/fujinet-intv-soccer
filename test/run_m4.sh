@@ -6,6 +6,7 @@
 # consoles re-baseline together, CRC rounds go back to matching, nobody
 # drops.  PLAYERS=2..4 (default 2).
 set -e
+. "$(dirname "$0")/serverlib.sh"
 BUILD=build
 RIG="$BUILD/rig"
 JZINTV="${JZINTV:-$HOME/Workspace/jzintv-20200712-src/bin/jzintv}"
@@ -35,7 +36,7 @@ while [ "$i" -le "$PLAYERS" ]; do
     FNS="$FNS $!"
     i=$((i+1))
 done
-python3 server/intv_relay_server.py --port 9109 --auto-go "$PLAYERS" \
+( relay_server --port 9109 --auto-go "$PLAYERS" ) \
     > "$RIG/m4_server.log" 2>&1 &
 SRV=$!
 trap 'kill $FNS $SRV 2>/dev/null || true' EXIT

@@ -5,25 +5,39 @@ room-based relay server.  Covers, in order:
   1. hello v2 (and a v1 reject), empty lobby
   2. occupancy statuses: solo=1, forming room counts, bit7 when full/started
   3. join -> ROOM broadcasts to every member, seat order = join order;
-     joining a GUEST of a forming room redirects into that room
+     joining a GUEST of a forming room redirects into that room (>=3 seats)
   4. host GO -> per-seat STARTs (seat/count/seed/delay/roster); a guest's
      GO is ignored
-  5. INPUT/CRC/STATE fanout to all-others, verbatim (4 players)
-  6. N-way CRC log: agree path and mismatch path (4 players)
+  5. INPUT/CRC/STATE fanout to all-others, verbatim
+  6. N-way CRC log: agree path and mismatch path
   7. join refusals: full room, started room
-  8. pre-start guest leave -> reseat + ROOM rebroadcast
+  8. pre-start guest leave -> reseat + ROOM rebroadcast (>=3 seats), or
+     dissolve when the room drops below two
   9. pre-start host leave -> ROOM count 0 (dissolved) to guests
  10. started drop -> PEER_LEFT(seat, name) to every survivor + dissolve
  11. --auto-go N starts the room automatically at N members
 
-Exit 0 = all assertions pass.  Run: python3 tools/bbnet_client_sim.py
+The gate is parameterised by seat count, because the relay is:
+
+    SEATS=2 SERVER=py tools/bbnet_client_sim.py   # Soccer, reference server
+    SEATS=2 SERVER=c  tools/bbnet_client_sim.py   # Soccer, C port
+    SEATS=4 SERVER=c  tools/bbnet_client_sim.py   # Bowling's shape, one build
+
+SEATS defaults to 2 (this game).  This repo's Python server is pinned at
+MAX_SEATS = 2, so SEATS=4 requires SERVER=c.
+
+Exit 0 = all assertions pass.
 """
+import os
 import socket
 import subprocess
 import sys
 import time
 
 PORT = 9139
+SEATS = int(os.environ.get("SEATS", "2"))
+SERVER = os.environ.get("SERVER", "py")
+ROOM_NAMES = ["ALICE", "BOB", "CAROL", "DAVE"]
 
 T = dict(HELLO=0x01, LIST=0x02, LOBBY=0x03, JOIN=0x04, START=0x05,
          INPUT=0x06, CRC=0x07, STATE=0x08, RESYNC=0x09, BYE=0x0A,
@@ -37,6 +51,11 @@ def frame(t, payload=b""):
 
 def pad(name):
     return name.encode()[:8].ljust(8, b"\0")
+
+
+def st(n):
+    """Expected LOBBY status byte for a room of n members: bit7 once full."""
+    return (0x80 | n) if n >= SEATS else n
 
 
 class Cli:
@@ -107,12 +126,34 @@ def roster_names(raw):
 
 
 def start_server(*extra):
-    srv = subprocess.Popen(
-        [sys.executable, "server/intv_relay_server.py", "--port", str(PORT),
-         *extra],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(0.4)
-    return srv
+    if SERVER == "c":
+        cmd = ["server/c/intv-relay", "--port", str(PORT),
+               "--max-seats", str(SEATS), *extra]
+        if not os.access(cmd[0], os.X_OK):
+            sys.exit(f"SERVER=c: {cmd[0]} is not built -- run: make -C server/c")
+    else:
+        cmd = [sys.executable, "server/intv_relay_server.py",
+               "--port", str(PORT), *extra]
+    srv = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", PORT), 0.2).close()
+            return srv
+        except OSError:
+            if srv.poll() is not None:
+                sys.exit(f"server exited during boot:\n{srv.communicate()[0]}")
+            time.sleep(0.05)
+    sys.exit("server never came up")
+
+
+def expect_silence(cli, why):
+    try:
+        cli.recv_frame(timeout=0.3)
+        raise AssertionError(why)
+    except socket.timeout:
+        pass
 
 
 def scenario_main():
@@ -130,57 +171,64 @@ def scenario_main():
             pass
         v1.close()
 
-        b = Cli("BOB"); b.expect("LOBBY")
-        c = Cli("CAROL"); c.expect("LOBBY")
-        d = Cli("DAVE"); d.expect("LOBBY")
+        names = ROOM_NAMES[:SEATS]
+        clis = [a] + [Cli(n) for n in names[1:]]
+        for c in clis[1:]:
+            c.expect("LOBBY")
+        e = Cli("EVE")                      # the outsider / observer
+        e.expect("LOBBY")
 
         # -- 2/3: joins build a room; ROOM broadcast; occupancy -------------
-        assert lobby_status(b.lobby(), "ALICE") == 1, "solo status != 1"
-        b.send(frame(T["JOIN"], pad("ALICE")))
-        for cli in (a, b):
+        assert lobby_status(e.lobby(), "ALICE") == st(1), "solo status wrong"
+        clis[1].send(frame(T["JOIN"], pad("ALICE")))
+        for cli in clis[:2]:
             p = cli.expect("ROOM")
-            assert p[0] == 2 and roster_names(p[1:33])[:2] == ["ALICE", "BOB"], \
+            assert p[0] == 2 and roster_names(p[1:33])[:2] == names[:2], \
                 f"bad ROOM after first join: {p!r}"
-        assert lobby_status(c.lobby(), "ALICE") == 2, "forming status != 2"
-        assert lobby_status(c.lobby(), "BOB") == 2, "guest shares room status"
+        assert lobby_status(e.lobby(), "ALICE") == st(2), "forming status wrong"
+        assert lobby_status(e.lobby(), "BOB") == st(2), "guest shares room status"
 
-        # -- 3b: joining a GUEST redirects into the room --------------------
-        c.send(frame(T["JOIN"], pad("BOB")))
-        for cli in (a, b, c):
-            p = cli.expect("ROOM")
-            assert p[0] == 3 and roster_names(p[1:33])[:3] == \
-                ["ALICE", "BOB", "CAROL"], f"guest-join redirect failed: {p!r}"
+        # -- 3b: joining a GUEST redirects into the room (needs >= 3 seats) --
+        if SEATS >= 3:
+            clis[2].send(frame(T["JOIN"], pad("BOB")))
+            for cli in clis[:3]:
+                p = cli.expect("ROOM")
+                assert p[0] == 3 and roster_names(p[1:33])[:3] == names[:3], \
+                    f"guest-join redirect failed: {p!r}"
+        else:
+            print("  (guest-join redirect skipped: needs >= 3 seats)")
 
-        d.send(frame(T["JOIN"], pad("ALICE")))
-        for cli in (a, b, c, d):
-            p = cli.expect("ROOM")
-            assert p[0] == 4, f"bad ROOM at 4: {p!r}"
+        for i in range(3, SEATS):
+            clis[i].send(frame(T["JOIN"], pad("ALICE")))
+            for cli in clis[:i + 1]:
+                p = cli.expect("ROOM")
+                assert p[0] == i + 1, f"bad ROOM at {i + 1}: {p!r}"
 
         # -- 7a: a full room is unjoinable ----------------------------------
-        e = Cli("EVE"); e.expect("LOBBY")
-        st = lobby_status(e.lobby(), "ALICE")
-        assert st == (0x80 | 4), f"full status != $84: {st:#x}"
+        status = lobby_status(e.lobby(), "ALICE")
+        assert status == (0x80 | SEATS), \
+            f"full status != ${0x80 | SEATS:02X}: {status:#x}"
         e.send(frame(T["JOIN"], pad("ALICE")))
         e.expect("LOBBY")
 
         # -- 4: host GO -> per-seat STARTs ----------------------------------
-        # (a non-host GO first: must be ignored)
-        b.send(frame(T["GO"]))
-        a.send(frame(T["GO"]))
+        clis[1].send(frame(T["GO"]))        # a non-host GO: must be ignored
+        clis[0].send(frame(T["GO"]))
         seeds = set()
-        for seat, cli in enumerate((a, b, c, d)):
+        for seat, cli in enumerate(clis):
             p = cli.expect("START")
+            assert len(p) == 37, f"START payload must be 37 bytes: {len(p)}"
             assert p[0] == seat, f"seat mismatch: {p!r}"
-            assert p[1] == 4, f"count mismatch: {p!r}"
+            assert p[1] == SEATS, f"count mismatch: {p!r}"
             seeds.add((p[2], p[3]))
             assert p[4] >= 1, "delay missing"
-            assert roster_names(p[5:37]) == ["ALICE", "BOB", "CAROL", "DAVE"], \
+            assert roster_names(p[5:37])[:SEATS] == names, \
                 f"roster mismatch: {p!r}"
         assert len(seeds) == 1, "seed differed between seats"
 
         # -- 2b: started room shows bit7 ------------------------------------
-        st = lobby_status(e.lobby(), "ALICE")
-        assert st == (0x80 | 4), f"started status != $84: {st:#x}"
+        status = lobby_status(e.lobby(), "ALICE")
+        assert status == (0x80 | SEATS), f"started status wrong: {status:#x}"
 
         # -- 7b: joining into a started room is refused ---------------------
         e.send(frame(T["JOIN"], pad("ALICE")))
@@ -188,74 +236,85 @@ def scenario_main():
 
         # -- 5: INPUT fanout to all-others, verbatim ------------------------
         inp = bytes([0, 5, 0, 0x44, 0])         # seat 0, tick 5
-        a.send(frame(T["INPUT"], inp))
-        for cli in (b, c, d):
+        clis[0].send(frame(T["INPUT"], inp))
+        for cli in clis[1:]:
             p = cli.expect("INPUT")
             assert p == inp, f"INPUT not verbatim: {p!r}"
-        try:
-            a.recv_frame(timeout=0.3)
-            raise AssertionError("sender got its own INPUT back")
-        except socket.timeout:
-            pass
+        expect_silence(clis[0], "sender got its own INPUT back")
 
         # STATE fanout (host push)
         stt = bytes([0, 0xFF, 9, 0])            # BEGIN-ish
-        a.send(frame(T["STATE"], stt))
-        for cli in (b, c, d):
+        clis[0].send(frame(T["STATE"], stt))
+        for cli in clis[1:]:
             assert cli.expect("STATE") == stt
 
-        # -- 6: 4-way CRC agree, then mismatch ------------------------------
+        # -- 6: N-way CRC agree, then mismatch ------------------------------
         def crc(cli, seat, tick, val):
             cli.send(frame(T["CRC"], bytes([seat, tick & 0xFF, tick >> 8,
                                             val & 0xFF, val >> 8])))
         for rnd in range(4):                    # 4 agreed rounds -> log line
             tick = 64 * (rnd + 1)
-            for seat, cli in enumerate((a, b, c, d)):
+            for seat, cli in enumerate(clis):
                 crc(cli, seat, tick, 0xBEEF)
-            # each console sees the other three's CRCs (fanout)
-            for cli in (a, b, c, d):
-                cli.expect("CRC"); cli.expect("CRC"); cli.expect("CRC")
-        crc(a, 0, 320, 0x1111)
-        crc(b, 1, 320, 0x2222)
-        crc(c, 2, 320, 0x1111)
-        crc(d, 3, 320, 0x1111)
-        for cli in (a, b, c, d):
-            cli.expect("CRC"); cli.expect("CRC"); cli.expect("CRC")
+            for cli in clis:                    # each sees the others' CRCs
+                for _ in range(SEATS - 1):
+                    cli.expect("CRC")
+        for seat, cli in enumerate(clis):
+            crc(cli, seat, 320, 0x2222 if seat == 1 else 0x1111)
+        for cli in clis:
+            for _ in range(SEATS - 1):
+                cli.expect("CRC")
 
         # -- 10: started drop -> PEER_LEFT(seat,name) to all survivors ------
-        b.close()                               # seat 1 walks out
-        for cli in (a, c, d):
+        clis[1].close()                         # seat 1 walks out
+        for cli in [clis[0]] + clis[2:]:
             p = cli.expect("PEER_LEFT")
             assert p[0] == 1 and p[1:9].rstrip(b"\0") == b"BOB", \
                 f"bad PEER_LEFT: {p!r}"
-        # room is gone; everyone solo again
         time.sleep(0.2)
         assert lobby_status(e.lobby(), "ALICE") == 1, "not solo after dissolve"
-        assert lobby_status(e.lobby(), "CAROL") == 1
+        for cli in clis[2:]:
+            assert lobby_status(e.lobby(), cli.name) == 1
         e.close()
+        for cli in clis[2:]:
+            cli.close()
 
-        # -- 8: pre-start guest leave -> reseat + rebroadcast ---------------
-        c.send(frame(T["JOIN"], pad("ALICE")))
-        a.expect("ROOM"); c.expect("ROOM")
-        d.send(frame(T["JOIN"], pad("ALICE")))
-        for cli in (a, c, d):
-            cli.expect("ROOM")
-        c.close()                               # seat 1 leaves pre-start
-        p = a.expect("ROOM")
-        assert p[0] == 2 and roster_names(p[1:33])[:2] == ["ALICE", "DAVE"], \
-            f"reseat failed: {p!r}"
-        d.expect("ROOM")
+        # -- 8: pre-start guest leave ---------------------------------------
+        host = clis[0]                          # ALICE, solo again
+        g1 = Cli("GUESTA"); g1.expect("LOBBY")
+        g1.send(frame(T["JOIN"], pad("ALICE")))
+        host.expect("ROOM"); g1.expect("ROOM")
+        if SEATS >= 3:
+            g2 = Cli("GUESTB"); g2.expect("LOBBY")
+            g2.send(frame(T["JOIN"], pad("ALICE")))
+            for cli in (host, g1, g2):
+                cli.expect("ROOM")
+            g1.close()                          # guest leaves a room of 3
+            p = host.expect("ROOM")
+            assert p[0] == 2 and \
+                roster_names(p[1:33])[:2] == ["ALICE", "GUESTB"], \
+                f"reseat failed: {p!r}"
+            g2.expect("ROOM")
+            tail = g2
+        else:
+            g1.close()                          # guest leaves a room of 2
+            p = host.expect("ROOM")
+            assert p[0] == 0, \
+                f"a 2-seat guest leave must dissolve the room: {p!r}"
+            tail = Cli("GUESTC"); tail.expect("LOBBY")
+            tail.send(frame(T["JOIN"], pad("ALICE")))
+            host.expect("ROOM"); tail.expect("ROOM")
 
         # -- 9: pre-start host leave -> dissolved (count 0) -----------------
-        a.close()
-        p = d.expect("ROOM")
+        host.close()
+        p = tail.expect("ROOM")
         assert p[0] == 0, f"expected dissolved ROOM, got {p!r}"
+        tail.close()
 
-        d.close()
-        print("scenario 1-10 OK")
+        print(f"scenario 1-10 OK ({SEATS} seats, SERVER={SERVER})")
     finally:
         srv.terminate()
-        out = srv.communicate(timeout=5)[0]
+        out = srv.communicate(timeout=15)[0]
         for want in ("match: room", "CRC MISMATCH tick 320",
                      "(4 rounds)", "peer left"):
             assert want in out, f"server log missing {want!r}:\n{out}"
@@ -275,46 +334,57 @@ def scenario_autogo():
         print("scenario auto-go OK")
     finally:
         srv.terminate()
-        srv.communicate(timeout=5)
+        srv.communicate(timeout=15)
 
 
-def scenario_four():
-    srv = start_server("--auto-go", "4")
+def scenario_full():
+    """--auto-go at capacity, an over-capacity join, and full-width fanout."""
+    srv = start_server("--auto-go", str(SEATS))
     try:
-        clis = [Cli(n) for n in ("P1AA", "P2BB", "P3CC", "P4DD")]
+        pnames = [f"P{i + 1}{chr(ord('A') + i) * 2}" for i in range(SEATS)]
+        clis = [Cli(n) for n in pnames]
         for c in clis:
             c.expect("LOBBY")
         for c in clis[1:]:
-            c.send(frame(T["JOIN"], pad("P1AA")))
+            c.send(frame(T["JOIN"], pad(pnames[0])))
         # drain ROOM broadcasts until STARTs arrive
         for seat, c in enumerate(clis):
             while True:
                 t, p = c.recv_frame()
                 if t == T["START"]:
                     break
-            assert p[0] == seat and p[1] == 4, f"4p START wrong: {p!r}"
-            assert roster_names(p[5:37]) == ["P1AA", "P2BB", "P3CC", "P4DD"]
-        # a 5th player cannot join a full/started room
-        e = Cli("P5EE"); e.expect("LOBBY")
-        e.send(frame(T["JOIN"], pad("P1AA")))
+            assert p[0] == seat and p[1] == SEATS, f"START wrong: {p!r}"
+            assert roster_names(p[5:37])[:SEATS] == pnames
+        # one more player cannot join a full/started room
+        e = Cli("PZZZ"); e.expect("LOBBY")
+        e.send(frame(T["JOIN"], pad(pnames[0])))
         e.expect("LOBBY")
-        # 4-way input fanout: each send reaches exactly 3 others
-        msg = bytes([2, 7, 0, 0x40, 0])
-        clis[2].send(frame(T["INPUT"], msg))
+        # full-width input fanout: each send reaches exactly SEATS-1 others
+        sender = SEATS - 1
+        msg = bytes([sender, 7, 0, 0x40, 0])
+        clis[sender].send(frame(T["INPUT"], msg))
         for i, c in enumerate(clis):
-            if i == 2:
+            if i == sender:
                 continue
             assert c.expect("INPUT") == msg
+        expect_silence(clis[sender], "sender got its own INPUT back")
         for c in clis + [e]:
             c.close()
-        print("scenario 4-player OK")
+        print(f"scenario {SEATS}-player OK")
     finally:
         srv.terminate()
-        srv.communicate(timeout=5)
+        srv.communicate(timeout=15)
 
 
 if __name__ == "__main__":
+    if not 2 <= SEATS <= 4:
+        sys.exit(f"SEATS must be 2..4 (got {SEATS})")
+    if SEATS != 2 and SERVER != "c":
+        sys.exit("this repo's Python server is pinned at MAX_SEATS=2; "
+                 f"SEATS={SEATS} needs SERVER=c")
+    if SERVER not in ("py", "c"):
+        sys.exit(f"SERVER must be 'py' or 'c' (got {SERVER!r})")
     scenario_main()
     scenario_autogo()
-    scenario_four()
-    print("SERVER PROTOCOL GATE PASS")
+    scenario_full()
+    print(f"SERVER PROTOCOL GATE PASS (SEATS={SEATS}, SERVER={SERVER})")

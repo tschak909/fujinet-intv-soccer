@@ -6,6 +6,7 @@
 # Pass criteria: every console NET_ACTIVE with matching seat/count, ticks
 # advance, DIAG counters zero, N-way CRC rounds verified, no mismatches.
 set -e
+. "$(dirname "$0")/serverlib.sh"
 BUILD=build
 RIG="$BUILD/rig"
 PLAYERS="${PLAYERS:-2}"
@@ -52,7 +53,7 @@ while [ "$i" -le "$PLAYERS" ]; do
     FNS="$FNS $!"
     i=$((i+1))
 done
-python3 server/intv_relay_server.py --port 9109 --auto-go "$PLAYERS" \
+( relay_server --port 9109 --auto-go "$PLAYERS" ) \
     > "$RIG/server.log" 2>&1 &
 SRV=$!
 trap 'kill $FNS $SRV 2>/dev/null || true' EXIT

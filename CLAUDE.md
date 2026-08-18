@@ -74,8 +74,8 @@ too — it is the constant `$5869`.
 
 Gate ladder (each must pass before the next): verify-org → verify-patch →
 run_hookcheck.sh hook|virt → lagcheck → det (+ dest-phase) → echo-test →
-bbnet_client_sim.py → lobby → rig → m4 (run BOTH plain and QUIESCE=1) →
-peerleft → hardware.  Everything through peerleft is green; hardware play
+server-diff → bbnet_client_sim.py → lobby → rig → m4 (run BOTH plain and
+QUIESCE=1) → peerleft → hardware.  Everything through peerleft is green; hardware play
 and the goal/whistle path are unproven — see README's "What is NOT proven"
 and spikes/NOTES.md before claiming otherwise.
 
@@ -89,3 +89,33 @@ Assignments: production port 9109, FujiNet Lobby appkey 17, maxplayers 2.
 The server (`server/intv_relay_server.py`) is protocol v2 (seat-tagged,
 rooms); `MAX_SEATS` is room capacity (2) while `ROSTER_SLOTS` stays 4 because
 the client pins START at 38 bytes.
+
+There are now **two** servers. The Python is canonical; `server/c/` is a
+game-agnostic C port (`--max-seats` covers Soccer's 2 and Bowling's 4) that
+holds the same load in 2.9 MB RSS instead of 27.1 MB and links only libc.
+Rules for touching either:
+
+- `SERVER=py` (default) / `SERVER=c` selects the implementation in every gate,
+  via `test/serverlib.sh`. `RELAY=py|c` does the same in `run_production.sh`.
+- **Any protocol change must be made in both and re-proven with `make
+  server-diff`**, which compares every received frame and log line byte for
+  byte across five scenarios. Two implementations only stay in sync if the
+  diff between them is mechanical — that is why the C keeps the Python's
+  function names and their order in the file.
+- The `framing` scenario is EXPECTED to diverge and is reported, not failed:
+  `intv_relay_server.py:333-348` is missing the partial-frame guard that every
+  pre-v2 sibling has, so dribbled frames kill a Python connection. The C fixes
+  it. `--strict` fails on it if you ever repair the Python.
+- The log lines are a contract (`run_rig.sh`, `run_m4.sh` and
+  `bbnet_client_sim.py` grep them), including four `%r`-evaluation-order
+  quirks the C reproduces on purpose — see `server/c/README.md`.
+- C has no `log.exception` net: a bug the Python would log and shrug off takes
+  the relay down. Bounds-check every wire-derived index, and re-run
+  `make -C server/c asan` plus the differential after any edit.
+- The C's Lobby POST is plain HTTP to the Go server's `:8080`, not the TLS
+  proxy, so its `--lobby-url` takes an `http://` URL.
+
+`tools/bbnet_client_sim.py` and `tools/test_lobby_pub.py` are parameterised by
+`SEATS`/`SERVER`. Both were stale 4-seat copies from Bowling and failed
+against this game until the C port work; `SEATS=2 SERVER=py` is the honest
+2-seat gate, `SEATS=4 SERVER=c` proves the one-binary claim.

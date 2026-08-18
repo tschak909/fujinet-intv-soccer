@@ -9,6 +9,7 @@
 # Menu keys are injected by breaking after the menu's port read and
 # forcing R0; screens are decoded from BACKTAB (text + colour).
 set -e
+. "$(dirname "$0")/serverlib.sh"
 BUILD=build
 RIG="$BUILD/rig"
 JZINTV="${JZINTV:-$HOME/Workspace/jzintv-20200712-src/bin/jzintv}"
@@ -23,7 +24,7 @@ pkill -f 'fujinet -u 127.0.0.1:1808' 2>/dev/null || true
 sleep 0.5
 ( cd "$RIG/fn1" && exec ./fujinet -u 127.0.0.1:18081 ) > "$RIG/fn1.log" 2>&1 &
 FN1=$!
-python3 server/intv_relay_server.py --port 9109 > "$RIG/lb_server.log" 2>&1 &
+( relay_server --port 9109 ) > "$RIG/lb_server.log" 2>&1 &
 SRV=$!
 trap 'kill $FN1 $SRV $IDLERS 2>/dev/null || true' EXIT
 sleep 1.5

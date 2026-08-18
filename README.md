@@ -77,6 +77,20 @@ relay is mandatory — there is no listener or NAT story). Production runs use
 
 Assignments: relay port **9109**, Lobby appkey **17**, maxplayers **2**.
 
+`server/c/` is a C port of the same protocol, **game-agnostic** — `--max-seats`
+serves Soccer's 2 and Bowling's 4 from one build. It exists for footprint: it
+holds the same load in **2.9 MB RSS against the Python's 27.1 MB**
+(`test/run_soak.sh`), links nothing but libc and pthreads, and fixes a real
+defect — the v2 rewrite dropped the partial-frame guard that every pre-v2
+sibling still has, so a TCP segment boundary mid-frame corrupts or kills a
+Python connection. It buys nothing on throughput or latency, and does not
+claim to.
+
+The Python stays canonical. `make server-diff` drives both through identical
+scripted scenarios and compares every received frame and log line byte for
+byte; the gates select an implementation with `SERVER=py` (default) or
+`SERVER=c`. See `server/c/README.md`.
+
 ## Status
 
 Every automated gate passes.
@@ -95,6 +109,13 @@ Every automated gate passes.
 | `m4` | **pass** — fault detected and repaired; both the quiescent branch (`QUIESCE=1`) and the cap branch exercised |
 | `peerleft` | **pass** — clean and timeout branches |
 | `rom` | built — `N:TCP://fujinet.online:9109/` |
+| `server-diff` | **pass** — 5 scenarios byte-identical py vs c; `framing` diverges by design (see below) |
+| `bbnet_client_sim` | **pass** — `SEATS=2` against both servers, `SEATS=4` against the C |
+| `test_lobby_pub` | **pass** — both servers; the C body is byte-identical to `json.dumps` |
+| `soak` | **pass** — 2.9 MB vs 27.1 MB RSS, no growth in either |
+
+The console gates (`lobby`, `rig`, `m4` ×2, `peerleft` ×2) were run against
+**both** servers and give the same verdicts.
 
 ### What is NOT proven
 
@@ -109,6 +130,14 @@ Two things need a human at the console, and neither should be assumed:
    *mechanism* cannot recur here (this cart contains zero `$035E`
    references and no `$0149` gate) and `det` is clean under stall injection,
    but the sequence itself is unobserved. Watch it first in real play.
+
+3. **A live defect in the Python relay.** `intv_relay_server.py:333-348` is
+   missing the partial-frame guard every pre-v2 sibling has, so a TCP segment
+   boundary mid-frame either relays a truncated payload or kills the
+   connection with "internal protocol error". `make server-diff` demonstrates
+   it. The C relay fixes it; the Python has **not** been patched, because it
+   is the reference the C is diffed against and changing both at once would
+   destroy the oracle. Fix it there before the next port copies it forward.
 
 Also worth one look: the seat→team colours (yellow for seat 0, white for
 seat 1) were derived from the cart's own init constants and the live MOB
