@@ -410,7 +410,10 @@ LS_PASS:
 LS_PEER_LEFT:
         PSHR    R5
         JSR     R5,     DANCE_SETTLE    ; let the display dance tail finish
-        JSR     R5,     RS_DISPLAY_RESET ; legible even if the STIC was clobbered
+        ; NOT RS_DISPLAY_RESET here: that keeps the scroll (correct during
+        ; play) and reasserts the header's colour stack, which on this cart
+        ; is the pitch green.  The sim is dead now, so normalize instead.
+        JSR     R5,     UI_DISPLAY_NORMALIZE
         JSR     R5,     UI_CLS
         MVI     PEER_WHY, R0
         TSTR    R0

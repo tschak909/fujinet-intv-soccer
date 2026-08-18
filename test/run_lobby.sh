@@ -159,9 +159,12 @@ check(active == 1 and seat == 1 and count == 2 and roster == ["CHARLIE", "GUEST4
 r3, c3 = rowtc(last, 3, from_col=4)
 r4, c4 = rowtc(last, 4, from_col=4)
 you, _ = rowtc(last, 9)
-check("CHARLIE" in r3 and 2 in c3, f"roster row 1 red CHARLIE: {r3!r} {sorted(c3)}")
-check("GUEST" in r4 and 5 in c4, f"roster row 2 green GUEST47: {r4!r} {sorted(c4)}")
-check("YOU ARE BOWLER 2" in you, f"seat line: {you!r}")
+# Seat colours are this cart's team colours (session.asm SEAT_CLR_TBL):
+# seat 0 = YELLOW (6), seat 1 = WHITE (7), derived from the cart's own
+# init XORs $0006 / $0017 into the two teams' MOB records.
+check("CHARLIE" in r3 and 6 in c3, f"roster row 1 YELLOW CHARLIE: {r3!r} {sorted(c3)}")
+check("GUEST" in r4 and 7 in c4, f"roster row 2 WHITE GUEST47: {r4!r} {sorted(c4)}")
+check("YOU ARE TEAM" in you and "2" in you, f"seat line: {you!r}")
 
 print("LOBBY GUEST PASS" if ok else "LOBBY GUEST FAIL")
 sys.exit(0 if ok else 1)
@@ -244,7 +247,8 @@ roster = ["".join(chr(last.get(0x81C0 + 9 * s + i, 0)) for i in range(8)).rstrip
           for s in range(count or 0)]
 check(active == 1 and seat == 0 and count == 2 and roster[1] == "DELTA",
       f"GO started the match: seat={seat} count={count} roster={roster}")
-check("YOU ARE BOWLER 1" in rowtc(last, 9), f"seat line: {rowtc(last,9)!r}")
+check("YOU ARE TEAM" in rowtc(last, 9) and "1" in rowtc(last, 9),
+      f"seat line: {rowtc(last,9)!r}")
 print("LOBBY HOST PASS" if ok else "LOBBY HOST FAIL")
 sys.exit(0 if ok else 1)
 PYEOF

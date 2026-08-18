@@ -419,3 +419,103 @@ supported by: the coarse virt==hook agreement above, and the cart's own
 ordering inside entry 1 — scroll, sprites, the polled read, then `X_SCAN` at
 `$5058` — which means the values the poll consumes are the previous scan's
 output.
+
+---
+
+## M6-M9 — transport, lockstep, recovery, drop
+
+### M6 transport: PASS
+`make echo-test` — 100 clean echo rounds through `jzintv --fujinet` →
+fujinet-pc, `$8120 = $AA`, avg inter-arrival ~39-43 ms.
+
+### M7 rig: PASS, first run
+```
+console 1: seat=0 count=2 active=1 dropped=0 tick=1603 diag=[0,0,0,0]
+           phase=$04 clock=27:31 score=0-0 roster=['GUEST47','GUEST25']
+console 2: seat=1 count=2 active=1 dropped=0 tick=1607 diag=[0,0,0,0]
+           phase=$04 clock=27:30 score=0-0 roster=['GUEST47','GUEST25']
+server: match crc_mismatches=0 crc_rounds=24
+```
+Two real consoles in lockstep, zero CRC mismatches, all four DIAG counters
+zero on both. The seat-absolute `SHADOW_FROM_RINGS`, the re-null-before-tick
+fix for the in-tick `X_SCAN`, and the §7.24 countdown semantics all held on
+the first two-console run — which is the test none of the single-process
+gates can stand in for.
+
+The two consoles' clocks read one second apart only because console 2 is
+dumped four ticks later; the CRC rounds agree.
+
+The rig verdict now carries the destination-phase assertion (§7.25). Note
+that `GAME_TBL` is **useless** for this on this cart — it is the constant
+`$5869` — so the check reads game state directly, same as
+`check_dest_phase.py`.
+
+### M7b lobby: PASS, both seats
+Menu, dimming of started rooms, "ALREADY IN A GAME", cursor movement,
+waiting room, GO, and the seat line all render and decode correctly.
+Seat colours are **YELLOW (seat 0) / WHITE (seat 1)** — derived from the
+cart's own init (`L_50CD` XORs `$0006` into seat 0's three MOB records from
+`$031D` and `$0017` into seat 1's from `$0335`) and corroborated against the
+live MOB attribute registers. **Still worth one human look via
+`make run-hook`** before shipping; it is the one UI fact taken from
+disassembly plus register inspection rather than from a manual, since no
+NASL Soccer manual is available locally.
+
+### M8 desync recovery: PASS, and a finding about the gate
+
+Fault: rewrite console 2's own score `$0177` (inside the CRC range,
+unambiguously game state, and a divergence a player would actually notice).
+
+```
+console 1: active=1 dropped=0 hold=0 tick=1829 diag=[0,0,0,0]
+           resync gate: -> cap expired at 60 ticks (pushed mid-motion)
+server: mismatches=2 crc-ok-lines=6 recovered-after-fault=True
+```
+
+Detected, repaired, both consoles healthy — **but the push took the cap, not
+the quiescent gate.** The reason is real and worth stating: under fuzz input
+nobody ever scores, so `$0179` sits at `$04` for the entire run and no
+dead-ball bit is ever set. The gate is not broken; it is simply never
+reachable in an automated fuzz game.
+
+That would have left the whole §7.6 branch untested, so `run_m4.sh` gained a
+`QUIESCE=1` mode that forces the host's phase cell to the kickoff hold two
+seconds after the fault:
+
+```
+console 1: resync gate: -> QUIESCENT (dead ball, $0179 AND $7B) after 1 ticks
+QUIESCE run: the dead-ball branch of RS_PENDING fired as intended
+server: mismatches=1 crc-ok-lines=7 recovered-after-fault=True
+```
+
+So both branches are proven. In real play dead balls are frequent (every
+kickoff, goal, whistle and period break), so the gate should be the normal
+path and the 60-tick (~4 s) cap the exception.
+
+### M9 drop handling: PASS, both branches
+```
+clean:   PEER_SCR=1 PEER_WHY=1 left_name='GUEST25' diag=[0,0,0,0]
+         | PLAYER LEFT | GUEST25 | PRESS RESET | SLIP REJ TMO ERR | 00 00 00 00 |
+timeout: PEER_SCR=1 PEER_WHY=0 left_name=''      diag=[0,0,0,0]
+         | CONNECTION LOST | PRESS RESET | SLIP REJ TMO ERR | 00 00 00 00 |
+```
+
+The terminal screens now call **`UI_DISPLAY_NORMALIZE`** rather than
+`RS_DISPLAY_RESET`. The latter is the correct scrolling-cart routine
+*during play* — it deliberately leaves `$0030`/`$0031` alone because the
+scroll is live sim state — but it also reasserts the header colour stack,
+and this cart's header is `$04 x5`, the pitch green. Using it before a text
+screen would leave white text on a green field, shifted horizontally by
+whatever the last scroll value was. At the terminal screen the sim is dead
+and `DANCE_SETTLE` has already forced the EXEC default ISR back, so nothing
+repaints any of it: the scroll can be zeroed, the stack blacked, and the MOB
+shadow collapsed so the players do not float over the message.
+
+### Still open
+
+- **The goal/whistle/cheer transition has never been reached** in any
+  automated run — det finished 0-0 and so did both rig runs. That is exactly
+  where a §7.21 SFX leak would live if one exists. The static audit is clean
+  (zero `$035E` references anywhere in the cart, no `$0149` gate) and det
+  passes under stall injection, but the surface is **not** cleared.
+- Seat→colour needs one human confirmation on screen.

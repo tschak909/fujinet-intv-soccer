@@ -892,11 +892,17 @@ SES_ROSTER:
         MVO     R0,     UI_COLOR
         PULR    R7
 
+; Seat -> team colour.  Derived from the cart's own init: L_50CD XORs
+; $0006 into seat 0's three MOB records (from $031D) and $0017 into seat
+; 1's (from $0335), i.e. colour bits 6 = YELLOW and 7 = WHITE.  Corroborated
+; by the live MOB attribute registers during play ($0011/$0012 = yellow,
+; $0017 = white).  Only two entries: this cart has exactly two teams.
+; ** Confirm on screen with `make run-hook` before shipping. **
 SEAT_CLR_TBL:
-        DECLE   C_RED, C_GREEN, C_BLUE, C_DKGREEN
+        DECLE   C_YELLOW, C_WHITE
 
 ; ---------------------------------------------------------------------------
-; SES_ROOMSCR -- the pre-match waiting room: roster + "n OF 4" + the host
+; SES_ROOMSCR -- the pre-match waiting room: roster + "n OF 2" + the host
 ; GO hint (or the guest wait line).
 ; ---------------------------------------------------------------------------
 SES_ROOMSCR:
@@ -914,7 +920,7 @@ SES_ROOMSCR:
         SLL     R0,     2
         ADDR    R0,     R0
         XORI    #C_WHITE, R0
-        MVII    #$200+20*1+14, R4
+        MVII    #$200+20*1+13, R4       ; col 13: reads 'ROOM 2 OF 2', not '2OF'
         MVO@    R0,     R4
         JSR     R5,     SES_ROSTER
         MVII    #20*9,  R0
@@ -1073,7 +1079,7 @@ SES_FLEN:
         DECLE   $2222                   ; $0E ROOM       34 (count+roster)
         DECLE   $0000                   ; $0F GO         outbound
 
-STR_TITLE:      STRING  "BOWLING NETPLAY"
+STR_TITLE:      STRING  "SOCCER NETPLAY"
                 DECLE   0
 STR_NOFN:       STRING  "NO FUJINET - LOCAL GAME"
                 DECLE   0
@@ -1091,15 +1097,15 @@ STR_BUSY:       STRING  "ALREADY IN A GAME   "
                 DECLE   0
 ; Room / matched-screen strings.  Padded prompt-row strings overwrite each
 ; other in place.
-STR_ROOM:       STRING  "WAITING ROOM   OF 4"
+STR_ROOM:       STRING  "WAITING ROOM   OF 2"
                 DECLE   0
 STR_GOHINT:     STRING  "ENTER = START GAME  "
                 DECLE   0
 STR_WAITHOST:   STRING  "WAITING FOR HOST    "
                 DECLE   0
-STR_YOUARE:     STRING  "YOU ARE BOWLER"
+STR_YOUARE:     STRING  "YOU ARE TEAM"
                 DECLE   0
-STR_PICKS:      STRING  "GOOD LUCK"
+STR_PICKS:      STRING  "KICK OFF"
                 DECLE   0
 STR_GUEST:      STRING  "GUEST"
                 DECLE   0

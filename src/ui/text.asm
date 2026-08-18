@@ -27,6 +27,44 @@ C_WHITE         EQU     7
 ; into seat 1's from $0335.  SEAT_CLR_TBL in session.asm must match what is
 ; on screen -- verify it there, do not infer it here.
 
+; ---------------------------------------------------------------------------
+; UI_DISPLAY_NORMALIZE -- make the screen safe for a full-screen text
+; message.  Terminal and session screens ONLY.
+;
+; RS_DISPLAY_RESET is the wrong routine for this: it is the SCROLLING-cart
+; form (§7.5) and deliberately leaves STIC $0030/$0031 alone, because during
+; play the scroll is live sim state that the cart's ISR body repaints from
+; $015F every tick.  It also reasserts the colour stack from the header,
+; and this cart's header is $04 x5 -- the PITCH GREEN.  Using it before a
+; text screen therefore leaves white text on a green field, shifted
+; horizontally by whatever the last scroll value happened to be.
+;
+; Here the sim is dead and DANCE_SETTLE has already forced the EXEC default
+; ISR back, so nothing will repaint any of it: we can zero the scroll and
+; black the stack safely.  The MOB shadow is collapsed too, so the players
+; and the ball do not float over the message.
+;
+; Clobbers R0, R1, R4.
+; ---------------------------------------------------------------------------
+UI_DISPLAY_NORMALIZE:
+        PSHR    R5
+        MVI     $500D,  R0
+        MVO     R0,     $0032           ; border extension, from the header
+        CLRR    R0
+        MVO     R0,     $0030           ; horizontal scroll delay off
+        MVO     R0,     $0031           ; vertical too, for good measure
+        MVII    #$0028, R4              ; colour stack 0-3 + border -> black
+        MVII    #5,     R1
+@@dn_c: MVO@    R0,     R4
+        DECR    R1
+        BNEQ    @@dn_c
+        MVII    #$0300, R4              ; collapse the EXEC MOB shadow
+        MVII    #$18,   R1
+@@dn_m: MVO@    R0,     R4
+        DECR    R1
+        BNEQ    @@dn_m
+        PULR    R7
+
 ; UI_CLS -- blank the whole BACKTAB and reset the text colour to white.
 UI_CLS:
         PSHR    R5

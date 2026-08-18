@@ -74,7 +74,7 @@ while [ "$i" -le "$PLAYERS" ]; do
         # Later consoles launch 2 s apart; shorten their runs so everyone
         # quits at about the same wall moment (a console outliving its
         # peers by more than the gate timeout would count a bogus drop).
-        printf 'g 7 14D7\nn 14D5\nr %d\nm 8100 20\nm 8150 60\nm 81C0 30\nm 80C0 2\nq\n' \
+        printf 'g 7 14D7\nn 14D5\nr %d\nm 8100 20\nm 8150 60\nm 81C0 30\nm 80C0 2\nm 0170 10\nq\n' \
             $(( (RUN_SECS - 2 * (i - 1)) * 200000 ))
     } > "$RIG/c$i.scr"
     SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
@@ -116,16 +116,32 @@ for n in range(1, players + 1):
     roster = ["".join(chr(m.get(0x81C0 + 9 * s + i, 0)) for i in range(8)).rstrip("\0")
               for s in range(count)]
     gtbl = m.get(0x80C0, 0) | (m.get(0x80C1, 0) << 8)
+    phase = m.get(0x179, 0)
+    clk = (m.get(0x174), m.get(0x175))
+    score = (m.get(0x177), m.get(0x178))
     print(f"console {n}: name={name!r} seat={seat} count={count} "
           f"active={active} dropped={dropped} tick={tick} "
-          f"diag(slip,rej,tmo,err)={diag} GAME_TBL=${gtbl:04X} roster={roster}")
+          f"diag(slip,rej,tmo,err)={diag} phase=${phase:02X} "
+          f"clock={clk[0]:02X}:{clk[1]:02X} score={score[0]}-{score[1]} "
+          f"roster={roster}")
     seats.add(seat)
     ok &= (active == 1 and dropped == 0 and tick > 200
            and diag == [0, 0, 0, 0] and count == players)
-    # destination-phase assertion (PORTING.md §5.5): a run parked in the
-    # registration table passed no gameplay at all -- the Utopia trap.
-    if gtbl == 0x505B:
-        print(f"console {n}: PARKED IN REGISTRATION ($505B) -- no gameplay covered")
+    # Destination-phase assertion (PORTING.md §5.5, §7.25).  Any multi-console
+    # gate can park identically in a prompt exactly as a det pair can, and on
+    # this cart GAME_TBL is a CONSTANT ($5869, installed once at $50A1), so it
+    # carries no phase information at all -- the check has to come from game
+    # state.  See tools/check_dest_phase.py for the same three traps.
+    if phase == 0x02:
+        print(f"console {n}: PARKED IN THE KICKOFF HOLD ($0179=$02) -- "
+              f"no gameplay covered")
+        ok = False
+    if phase == 0x40:
+        print(f"console {n}: PARKED AT PERIOD OVER ($0179=$40) -- disc fuzz "
+              f"cannot answer the key-3 prompt (§7.25)")
+        ok = False
+    if clk == (0x2D, 0x00):
+        print(f"console {n}: match clock never left 45:00 -- play never went live")
         ok = False
 ok &= seats == set(range(players))
 if seats != set(range(players)):

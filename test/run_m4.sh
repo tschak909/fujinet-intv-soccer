@@ -57,12 +57,24 @@ while [ "$i" -le "$PLAYERS" ]; do
             j=$((j+1))
         done
         printf 'g 7 14D7\nn 14D5\n'
-        if [ "$i" = 2 ]; then
-            printf 'r 8000000\ne 16D 3\nr %d\n' $(( (SECS - 40) * 200000 ))
+        if [ "$i" = 1 ] && [ -n "$QUIESCE" ]; then
+            # QUIESCE=1: 2 s after the fault lands, force the HOST's phase
+            # cell to the kickoff hold ($02, a SC_PHASE_DEAD bit) so
+            # RS_PENDING's quiescent branch is exercised instead of the cap.
+            # Under fuzz the ball is otherwise never dead -- no goals are
+            # scored, so $0179 sits at $04 for the whole run and the gate
+            # code would never execute in any automated test.
+            printf 'r 8400000\ne 179 2\nr %d\n' $(( (SECS - 42) * 200000 ))
+        elif [ "$i" = 2 ]; then
+            # Fault: rewrite console 2's OWN SCORE ($0177).  It is inside
+            # the CRC range $015D-$01EF, it is unambiguously game state
+            # rather than scratch, and a divergence in it is exactly the
+            # kind a player would notice -- so recovery here is meaningful.
+            printf 'r 8000000\ne 177 5\nr %d\n' $(( (SECS - 40) * 200000 ))
         else
             printf 'r %d\n' $(( SECS * 200000 ))
         fi
-        printf 'm 8100 20\nm 8150 60\nm 80C0 2\nm 8180 10\nm 8090 10\nq\n'
+        printf 'm 8100 20\nm 8150 60\nm 80C0 2\nm 8180 10\nm 8090 10\nm 0170 10\nq\n'
     } > "$RIG/m4c$i.scr"
     SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
         timeout $((RUN_SECS + 200)) "$JZINTV" -d --script="$RIG/m4c$i.scr" \
@@ -99,16 +111,34 @@ for n in range(1, players + 1):
     why = m.get(0x818A, 0)
     gtbl = m.get(0x80C0, 0) | (m.get(0x80C1, 0) << 8)
     gate = "n/a (guest)" if seat else {
-        0: "never pushed", 1: f"QUIESCENT (gong-wait/registration) after {waited} ticks",
+        0: "never pushed",
+        1: f"QUIESCENT (dead ball, $0179 AND $7B) after {waited} ticks",
         2: f"cap expired at {waited} ticks (pushed mid-motion)"}.get(why, "?")
     print(f"console {n}: seat={seat} active={active} dropped={dropped} "
           f"hold={hold} tick={tick} diag(slip,rej,tmo,err)={diag}")
     print(f"           resync gate: pending={pend} GAME_TBL=${gtbl:04X} -> {gate}")
     ok &= (active == 1 and dropped == 0 and hold == 0 and tick > 400
            and diag == [0, 0, 0, 0])
-    if gtbl == 0x505B:
-        print(f"console {n}: PARKED IN REGISTRATION ($505B) -- no gameplay covered")
+    # Destination-phase assertion (§7.25).  GAME_TBL is a constant on this
+    # cart, so the check comes from game state -- same traps as the rig.
+    phase, clk = m.get(0x179, 0), (m.get(0x174), m.get(0x175))
+    print(f"           phase=${phase:02X} clock={clk[0]:02X}:{clk[1]:02X}")
+    if phase == 0x40:
+        print(f"console {n}: PARKED AT PERIOD OVER ($0179=$40) (§7.25)")
         ok = False
+    if clk == (0x2D, 0x00):
+        print(f"console {n}: match clock never left 45:00 -- play never went live")
+        ok = False
+
+# QUIESCE=1 exists to prove the quiescent branch works at all; require it.
+if os.environ.get("QUIESCE"):
+    host_why = cells(f"{rig}/m4c1.out").get(0x818A, 0)
+    if host_why != 1:
+        print(f"QUIESCE run: host RS_GATE={host_why}, expected 1 (quiescent) "
+              f"-- the dead-ball branch of RS_PENDING did not fire")
+        ok = False
+    else:
+        print("QUIESCE run: the dead-ball branch of RS_PENDING fired as intended")
 
 lines = open(f"{rig}/m4_server.log").read().splitlines()
 mm = [i for i, l in enumerate(lines) if "CRC MISMATCH" in l]
