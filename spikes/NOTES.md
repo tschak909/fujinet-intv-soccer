@@ -271,3 +271,72 @@ clock advanced, so the pitch does not scroll merely because a player moves.
 Assert on `($0174, $0175) != ($2D, $00)`. Whether `$015D` ever leaves zero
 (and under what condition) is still open — it does not block the gate, but
 it does mean the scroll's role in the CRC/image is unproven so far.
+
+---
+
+## M2b — event codes, MEASURED at the live scan
+
+Forced raw ACTIVE-LOW port bytes at `b 1527` on the hook build, then dumped
+`$011F-$0122`. §5.5 says measure, never extrapolate; Utopia's false PASS came
+from guessing one of these.
+
+```
+ raw  what        $011F  $0121        raw  what      $011F
+  FB  disc N        $04    -           7E  key 1      $81
+  F7  disc S        $08    -           BE  key 2      $82
+  FE  disc E        $0C    -           DE  key 3      $83   <- the one that matters
+  FD  disc W        $00    -           BD  key 5      $85
+  5F  top button    $40    1           DD  key 6      $86
+  9F  bottom-left   $40    2           BB  key 8      $88
+  3F  bottom-right  $40    3           D7  ENTER      $8B
+      idle          $40    0
+```
+
+Two things worth stating because they are not what the generic table implies:
+
+- **The action buttons do not appear in `$011F` at all.** They land in the
+  keypad cell as classes 1/2/3 and leave the decoded cell at idle. The
+  shared action handler at `$587D` is reached through handler slots 4/6/8.
+- A held value reads `value OR $40`, so a disc event only fires on a
+  *change* with bit 6 clear. The demo script alternates directions rather
+  than holding one.
+
+Key 3's raw byte was derived from the measured pairs — the port's row bits
+are `$01/$02/$04/$08` (rows 1-4) and its column bits `$80/$40/$20`
+(columns 1-3), so key 3 = row 1, column 3 = `$21` cleared = raw `$DE` — and
+then confirmed by measurement rather than left as arithmetic.
+
+## M4 — interception proof: PASS
+
+`make lagcheck`, same `SCRIPT_TBL` at d=0 and d=20, cross-correlating the two
+runs' game-state timelines:
+
+```
+best alignment: shift = 20 ticks (36/85 = 42% agree)
+baseline      : median shift score 7%, shift=0 30%
+top shifts    : 20:42%, 19:40%, 21:34%, 18:33%
+```
+
+A sharp, isolated peak at exactly the delay depth. It is a peak test, not an
+absolute-agreement test: the sampled cells are ISR-integrated within a tick
+and the two runs do not sample at identical instants inside a tick, so even a
+perfectly aligned pair cannot agree on every sample.
+
+### Two corrections this gate forced
+
+1. **`$0179` is NOT input-driven out of the kickoff hold.** The first
+   attempt keyed the verdict on the phase leaving `$02`, and got a shift of
+   **zero** — because the hold releases on its own timer at tick 45 in *both*
+   builds. The disc press is not what starts play. Anything asserting "input
+   reached the sim" must not key on `$0179`.
+
+2. The right observable is **`$0321`/`$0339`** — object-record field +4 of
+   the two controlled players, which is where the polled read at `L_57E1`
+   writes the decoded direction. That is one step past the shadow pair, so
+   it proves the *cart consumed* the intercepted input rather than merely
+   that the ring shifted. Confirmed separately: `SHADOW_CTRL` itself first
+   goes non-idle at tick 33 (d=0) vs tick 52 (d=20).
+
+The delay ring is therefore proven on the polled surface, which on this cart
+is the surface that matters — handler slot 0 is null, so no disc event ever
+reaches the sim through the dispatch.

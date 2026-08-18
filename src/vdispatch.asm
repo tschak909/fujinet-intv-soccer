@@ -75,10 +75,12 @@ VIRT_CAPTURE:
         PULR    R7
     ENDI
     IF (SPIKE_REPLAY = 0) AND (SPIKE_SCRIPT <> 0)
-        ; Scripted demo first: drive the whole registration flow and the
-        ; first deliveries (fuzz alone would park in SELECT GAME forever
-        ; -- the Baseball never-pitched coverage hole, acute here because
-        ; Bowling is MOSTLY prompts), then hand over to the fuzz.
+        ; Scripted demo first: kick off, run both teams, work the action
+        ; buttons and answer the period-over key-3 prompt -- then hand over
+        ; to the masked fuzz.  Fuzz alone cannot start this cart: it sits
+        ; in the kickoff hold until a fresh disc event arrives, and it can
+        ; NEVER leave period-over, whose only exit is a keypad 3 that a
+        ; $3F-masked disc stream cannot produce (§7.25).
         PSHR    R1
         JSR     R5,     SCR_STEP        ; R2 = row addr, 0 when done
         PULR    R1
@@ -200,87 +202,79 @@ SCR_STEP:
         CLRR    R2
         MOVR    R5,     R7
 
-; Demo script: the full 2-bowler registration, then bowler 1's first
-; delivery and the start of bowler 2's.  Column dec0/kp0 = seat 0 (the
-; host: global prompts + BOWLER 1), dec1/kp1 = seat 1 (BOWLER 2) -- the
-; TURN ARBITER routes whichever column belongs to the seat in control, so
-; off-turn column values are provably ignored (that is part of what M5
-; verifies).  Event encoding (PORTING.md generic table, TO BE re-measured
-; live at the scan per §5.5 before this script is trusted): keypad digit
-; k fresh = $80|k, ENTER = $8B, idle = $40, disc fresh = direction 0-15,
-; action classes held in the kp cell: 1 = top (loft), 2 = bottom-left
-; (position), 3 = bottom-right (aim hold/release).
-; Registration keys: game 5 = Bowling; slickness 5; weights key 8 = 13
-; lbs; hand 9 = RIGHT / 8 = LEFT.  '# BOWLERS' is NOT in the script --
-; the ARB_INJECT sequencer answers it (idle rows leave it room).
+; Demo script for NASL Soccer.  Column dec0/kp0 = seat 0 (left pad,
+; $011F, controlled MOB $031D); dec1/kp1 = seat 1 (right pad, $0120, MOB
+; $0335).  There is no turn arbiter on this cart: BOTH columns are live
+; every tick, so the two teams genuinely play at the same time.
+;
+; ** EVERY CODE BELOW WAS MEASURED AT THE LIVE SCAN, not extrapolated **
+; (PORTING.md §5.5 -- the rule Utopia paid for).  Forced raw ACTIVE-LOW
+; port bytes at `b 1527`, then dumped $011F-$0122, hook build:
+;
+;   raw $FB  disc N        -> $011F = $04      raw $5F  top btn -> $0121 = 1
+;   raw $F7  disc S        -> $011F = $08      raw $9F  btm-L   -> $0121 = 2
+;   raw $FE  disc E        -> $011F = $0C      raw $3F  btm-R   -> $0121 = 3
+;   raw $FD  disc W        -> $011F = $00
+;   raw $7E  key 1 -> $81   raw $BE  key 2 -> $82   raw $DE  key 3 -> $83
+;   raw $BD  key 5 -> $85   raw $DD  key 6 -> $86   raw $BB  key 8 -> $88
+;   raw $D7  ENTER -> $8B   idle -> $40; a held value reads value OR $40
+;
+; Note the action buttons land in the KEYPAD cell ($0121/$0122) as classes
+; 1/2/3 and leave $011F at idle -- they are not disc values.  A disc event
+; only fires when the value CHANGES with bit 6 clear, so the movement rows
+; alternate directions rather than holding one.
+;
+; Coverage this script must reach, in order (§5.5/§7.25):
+;   1. settle in the kickoff hold ($0179 = $02)
+;   2. seat 0 fresh disc -> play goes live ($0179 = $04), clock starts
+;   3. both seats moving simultaneously, different directions
+;   4. action buttons on both seats (the $587D shared handler, which
+;      branches on the controller index -- this is what proves VD_CTRL)
+;   5. sustained play, long enough to exercise the AI entry (interval $14)
+;      and the SFX/whistle surface (§7.21)
+;   6. a key-3 row, because $58F9's period-over shortcut is the ONE keypad
+;      handler on this cart and masked $3F disc fuzz can NEVER produce it.
+;      Without this row a run that reaches period-over parks there forever
+;      and every CRC gate still "passes" (§7.25).
+;   7. hand over to the masked fuzz.
 SCRIPT_TBL:
-        DECLE   20, $40, $40, 0, 0      ; settle on SELECT GAME:
-        DECLE   2,  $85, $40, 0, 0      ; host: key 5 (BOWLING)
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; host: ENTER -> step 1
-        DECLE   12, $40, $40, 0, 0      ; injector answers # BOWLERS
-        DECLE   2,  $85, $40, 0, 0      ; host: slickness 5
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; host: ENTER -> BOWLER 1
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $88, $40, 0, 0      ; seat 0: weight key 8
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; ENTER -> hand prompt
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $89, $40, 0, 0      ; seat 0: hand 9 = RIGHT
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; ENTER -> BOWLER 2
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $88, 0, 0      ; seat 1: weight key 8
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $8B, 0, 0      ; seat 1: ENTER
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $88, 0, 0      ; seat 1: hand 8 = LEFT
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $8B, 0, 0      ; seat 1: ENTER -> alley (at N=2)
-        ; Bowlers 3/4 (seats 2/3 read columns 0/1 by parity) -- these rows
-        ; answer their weight/hand prompts at N=3/4.  At N=2 registration
-        ; is already over: the alley is drawing behind the NULL table, so
-        ; the same events dispatch nowhere (and any that land later hit
-        ; the score-view keys -- deterministic either way).  Without these
-        ; rows a 4-player rig PARKS IN REGISTRATION FOREVER and still
-        ; "passes" every CRC check -- the Utopia §5.5 trap, caught live by
-        ; the N=4 m4 run's GAME_TBL=$505B report.
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $88, $40, 0, 0      ; seat 2: weight
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; seat 2: ENTER
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $89, $40, 0, 0      ; seat 2: hand RIGHT
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $8B, $40, 0, 0      ; seat 2: ENTER
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $88, 0, 0      ; seat 3: weight
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $8B, 0, 0      ; seat 3: ENTER
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $89, 0, 0      ; seat 3: hand RIGHT
-        DECLE   3,  $40, $40, 0, 0
-        DECLE   2,  $40, $8B, 0, 0      ; seat 3: ENTER -> alley drawn
-        DECLE   30, $40, $40, 0, 0      ; alley draw + gong settle
-        ; --- bowler 1 (seat 0) first ball
-        DECLE   2,  $08, $40, 0, 0      ; disc: pick up ball
+        DECLE   20, $40, $40, 0, 0      ; settle in the kickoff hold
+        ; --- kick off: seat 0 fresh disc north
+        DECLE   3,  $04, $40, 0, 0
         DECLE   4,  $40, $40, 0, 0
-        DECLE   6,  $40, $40, 2, 0      ; hold bottom-left: step position
+        ; --- both teams run, alternating directions so events stay fresh
+        DECLE   6,  $0C, $00, 0, 0      ; seat 0 east, seat 1 west
+        DECLE   6,  $04, $08, 0, 0      ; seat 0 north, seat 1 south
+        DECLE   6,  $00, $0C, 0, 0
+        DECLE   6,  $08, $04, 0, 0
+        ; --- action buttons, both seats, all three classes
+        DECLE   4,  $40, $40, 3, 1      ; seat 0 btm-R, seat 1 top
         DECLE   4,  $40, $40, 0, 0
-        DECLE   12, $40, $40, 3, 0      ; hold bottom-right: aim sweep
-        DECLE   2,  $40, $40, 0, 0      ; release -> approach begins
+        DECLE   4,  $40, $40, 2, 3      ; seat 0 btm-L, seat 1 btm-R
+        DECLE   4,  $40, $40, 0, 0
+        ; --- sustained play: the AI entry is interval $14, so this has to
+        ; run long enough for it to fire many times, and long enough for a
+        ; goal (and its whistle/cheer SFX) to be reachable
+        DECLE   8,  $0C, $00, 0, 0
+        DECLE   8,  $00, $0C, 0, 0
+        DECLE   4,  $40, $40, 3, 3      ; both shoot
         DECLE   8,  $40, $40, 0, 0
-        DECLE   2,  $04, $40, 0, 0      ; disc edge: set curve
-        DECLE   80, $40, $40, 0, 0      ; roll, pins, sweep, next bowler
-        ; --- bowler 2 (seat 1) first ball
-        DECLE   2,  $40, $08, 0, 0      ; disc: pick up ball
-        DECLE   4,  $40, $40, 0, 0
-        DECLE   12, $40, $40, 0, 3      ; aim hold
-        DECLE   2,  $40, $40, 0, 0      ; release -> approach
-        DECLE   8,  $40, $40, 0, 0
-        DECLE   2,  $40, $0C, 0, 0      ; curve
-        DECLE   80, $40, $40, 0, 0      ; roll out
+        DECLE   8,  $04, $08, 0, 0
+        DECLE   8,  $08, $04, 0, 0
+        DECLE   4,  $40, $40, 1, 2
+        DECLE   30, $40, $40, 0, 0      ; let the ball and the AI run
+        DECLE   8,  $0C, $0C, 0, 0
+        DECLE   8,  $00, $00, 0, 0
+        DECLE   4,  $40, $40, 3, 3
+        DECLE   40, $40, $40, 0, 0
+        ; --- period-over shortcut.  $58F9 accepts ONLY key 3, and only
+        ; while $0179 == $40 and $017A != 0.  Firing it at any other time
+        ; is a no-op, so it is safe to schedule unconditionally -- and it
+        ; is the only way a scripted run can ever leave half time.
+        DECLE   3,  $83, $40, 0, 0      ; seat 0: key 3
+        DECLE   6,  $40, $40, 0, 0
+        DECLE   3,  $40, $83, 0, 0      ; seat 1: key 3 (whoever is armed)
+        DECLE   10, $40, $40, 0, 0
         DECLE   0                       ; done -> SLF fuzz from here
     ENDI
 

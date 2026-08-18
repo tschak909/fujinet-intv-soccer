@@ -77,12 +77,11 @@ LS_PASS:
         MVI     NET_DELAY, R2
         ADDR    R1,     R2              ; R2 = T+d
     IF NET_FUZZ <> 0
-        ; Rig builds: the demo script first (registration + the opening
-        ; deliveries), then pseudo-random input seeded per console from
-        ; boot entropy.  The script has two columns; seat s reads column
-        ; s AND 1 (seats 2/3 share the columns -- the turn arbiter only
-        ; replays the seat whose prompt/turn it is, so shared columns are
-        ; provably ignored off-turn).
+        ; Rig builds: the demo script first (kickoff, both teams running,
+        ; action buttons, the period-over key-3 answer), then pseudo-random
+        ; input seeded per console from boot entropy.  The script has two
+        ; columns and this cart has exactly two seats, so seat s reads
+        ; column s -- both columns are live every tick, no arbitration.
         ; SCR_STEP clobbers R1/R2 -- and R2 here is T+d, the ring slot AND
         ; the tick the INPUT frame carries.  Losing it sent every fuzz-era
         ; input as "tick 0" (dropped as stale by the peer), which is how
