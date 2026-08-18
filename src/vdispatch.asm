@@ -1,14 +1,20 @@
 ; Virtual input-event dispatch engine -- seat-generalized for 2-4 players.
 ;
-; Bowling is PURE dispatch-only (zero polled $011F reads, spikes/NOTES.md
-; M2): all input reaches game code through the $035D handler tables, and
-; every handler is controller-blind (ignores R1, the controller index the
-; EXEC dispatch passes).  The engine is seat-indexed: each seat owns one
-; 256-cell ring page (decoded at SEAT_RING + seat*$100, keypad cell at
-; SEAT_KP + seat*$100), VD_SIDE names the seat whose ring is dispatched,
-; and the turn arbiter (src/hook.asm ARB_COMPUTE) picks the single
-; controlling seat per tick.  LS_VCALL passes VD_CTRL (constant 0 here)
-; as the handler's controller index, decoupled from the seat.
+; Soccer is a HYBRID cart (spikes/NOTES.md M2 #2): input reaches game code
+; BOTH through the $035D handler table AND through four polled reads of
+; $011F/$0120 patched to the shadow pair.  In fact slot 0 (disc) of the
+; single handler table $5869 is NULL, so no disc event dispatches anywhere
+; -- movement reaches the sim ONLY via the polls, and the dispatch carries
+; just the action buttons and the one keypad handler.  Both surfaces have
+; to work; neither alone is sufficient.
+;
+; The engine is seat-indexed: each seat owns one 256-cell ring page
+; (decoded at SEAT_RING + seat*$100, keypad cell at SEAT_KP + seat*$100),
+; and VD_SIDE names the seat whose ring is dispatched.  There is NO turn
+; arbiter here -- both seats replay every tick.  LS_VCALL passes VD_CTRL as
+; the handler's controller index, and unlike Bowling that is load-bearing:
+; the shared action body at $587D branches on it ($5886 TSTR R1) to pick
+; $011F/MOB $031D versus $0120/MOB $0335.  VD_CTRL tracks VD_SIDE.
 ; LS_* names are kept verbatim from the Baseball engine.
 
 ; ---------------------------------------------------------------------------
@@ -279,19 +285,25 @@ SCRIPT_TBL:
     ENDI
 
 ; ---------------------------------------------------------------------------
-; DANCE_SETTLE -- Bowling's only game ISR is a ONE-SHOT at game over
-; ($5E18 installed at $5DF5, which clears the border colour and restores
-; the EXEC default itself within one frame -- spikes/NOTES.md M2).  The
-; wait-out below can therefore only ever spin for a frame; the forced
-; restore is the usual belt-and-braces for a terminal freeze landing in
-; that exact window.
+; DANCE_SETTLE -- wait out the cart's scroll ISR before taking over the
+; display (PORTING.md §7.10).
+;
+; Soccer installs its own ISR body ($55EF, from $55DE) on every 20 Hz tick
+; to shift BACKTAB rows and write the STIC scroll delay, and the body
+; restores the saved EXEC vector itself at $561D.  The install site is
+; single and the mainline waits for completion inside L_55B6, so the dance
+; cannot nest and the wait below is short.  $0101 is $55 while the cart's
+; body is installed and $11 otherwise, so the test is unambiguous.
+;
+; The forced restore is the belt-and-braces for a terminal freeze landing
+; in that window: a stranded $55EF would shift BACKTAB rows over the
+; peer-left screen every frame, forever -- Auto Racing's §7.10 failure.
 ; ---------------------------------------------------------------------------
-BW_ISR_BODY     EQU     $5E18           ; the one-shot game-over ISR body
 DANCE_SETTLE:
         PSHR    R5
         MVII    #6000,  R1
 @@ds_l: MVI     $101,   R0
-        CMPI    #BW_ISR_BODY SHR 8, R0
+        CMPI    #SC_ISR_BODY SHR 8, R0
         BNEQ    @@ds_done
         DECR    R1
         BNEQ    @@ds_l

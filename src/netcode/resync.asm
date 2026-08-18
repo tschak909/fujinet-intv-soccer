@@ -13,16 +13,25 @@
 ; visible -- see RS_PENDING for the ball-dead marker and the cap on waiting.
 ;
 ; State image (769 bytes, positions 0..768):
-;   0..146    $015D-$01EF game scratch (bytes; the whole Bowling game state
-;             incl. scores, pins, registration -- the cart zero-fills
-;             exactly this block at .START)
-;   147..626  $0200-$02EF BACKTAB (240 words, LE byte pairs -- alley,
-;             scoreboard and the name row travel for free)
-;   627..754  $031D-$035C object table (64 words, LE byte pairs; Bowling
-;             keeps no cart globals above the stack base -- M2 census)
-;   755..768  RNG_LO/HI, BW_ARM0/1, BW_CNT2/3/4 + BW_ARM2/3/4 (the block
-;             $8196-$819B), ARB_INJ, BW_PASSLEN ($0103 -- GAME-written 3
-;             vs 4 by phase, must survive a rebase), GAME_TBL_LO/HI
+;   0..146    $015D-$01EF game scratch (bytes; the whole Soccer game state
+;             -- scores, match clock, possession, phase, AND the scroll
+;             block $015D-$0166: velocity, accumulator, row deltas, the
+;             dance handshake and the SAVED EXEC ISR VECTOR at $0160/$0161.
+;             That last pair is a code pointer the cart's ISR body copies
+;             straight into $0100/$0101, so RS_REBASE clamps it to the EXEC
+;             default -- a corrupted wire byte there would install an
+;             arbitrary interrupt handler, past every bounds check, because
+;             the POSITION is legal.  PORTING.md §7.2's class.)
+;   147..626  $0200-$02EF BACKTAB (240 words, LE byte pairs -- the scrolled
+;             pitch and the scoreboard travel for free)
+;   627..754  $031D-$035C object table (64 words, LE byte pairs; the six
+;             players and the ball.  Soccer keeps no cart globals above the
+;             stack base -- M2 census)
+;   755..768  RNG_LO/HI, two spares, SC_CNT2/3/4 + three spares (the block
+;             $8196-$819B), one spare, SC_PASSLEN ($0103 -- not written by
+;             this cart, kept as free insurance), GAME_TBL_LO/HI.
+;             The spares are always zero: keeping Bowling's exact 14-entry
+;             tail is what lets every IMG_* bound below stand unswept.
 ; STATE chunk frame: [len][08][pos_lo][pos_hi][data...]; pos_hi = $FF marks
 ; control: pos_lo 0 = BEGIN (payload R_lo,R_hi), 1 = END.
 ; (PORTING.md 7.16: any change to the IMG_* constants above requires a
@@ -384,6 +393,7 @@ RS_REBASE:
         MVO     R0,     RS_PEND
         MVO     R0,     RS_PTMO
         JSR     R5,     RS_DISPLAY_RESET
+        JSR     R5,     RS_CLAMP_ISR
         MVI     RS_R_LO, R0
         MVO     R0,     TICK_LO
         MVI     RS_R_HI, R0
@@ -432,13 +442,22 @@ RS_REBASE:
 ; bonus: the image is now always serialized at the same fixed point in the
 ; pass, after the tick and its virtual dispatch have finished.
 ; ---------------------------------------------------------------------------
-; Bowling has the best quiescent coverage of any port: the gong-wait
-; ($503D adopted -- ball at the return, pins static, ALL five game timer
-; entries stopped) and the registration prompts ($505B) are both dead
-; moments the game spends most of its wall time in.  Everything else
-; (approach $5051, aim $5047, ball rolling $1906) is motion: wait for the
-; cap there.
-RS_PEND_MAX     EQU     40              ; game ticks (~2 s at 20 Hz)
+; $035D is installed exactly ONCE on this cart, at $50A1, and never
+; changes -- so the Baseball/Bowling route of reading the phase off the
+; adopted handler table does not exist here.  The phase lives in $0179, and
+; the cart supplies its own predicate: at $5915 the possession routine does
+; `MVI $0179,R0 / SDBD / ANDI #$007B,R0 / BNEQ bail`, i.e. any bit of
+; SC_PHASE_DEAD set means free-running play is NOT live.  Known bits:
+;   $02 kickoff / restart hold      $40 period over (also zeroes the scroll
+;   $10 goal celebration                velocity, so the pitch is not even
+;   $01 / $20 whistle                   moving -- the best moment of all)
+; The complement ($04, and $00) is live play, which is exactly when the
+; match clock at L_522F runs.
+;
+; A mid-play push is more visible on this cart than on any predecessor --
+; the whole pitch jumps horizontally, because the scroll accumulator is in
+; the image -- so prefer the gate and give the cap room.
+RS_PEND_MAX     EQU     60              ; game ticks (~4 s at the measured tick)
 
 RS_PENDING:
         PSHR    R5
@@ -454,15 +473,10 @@ RS_PENDING:
         MVI     RS_PTMO, R0
         INCR    R0
         MVO     R0,     RS_PTMO
-        ; quiescent?  gong-wait or registration = nothing moving
-        MVI     GAME_TBL_HI, R0
-        SWAP    R0,     1
-        ADD     GAME_TBL_LO, R0
-        CMPI    #BW_HTBL_RTRN, R0
-        BEQ     @@rp_go                 ; ball at the return: invisible swap
-        CMPI    #BW_HTBL_REG, R0
-        BEQ     @@rp_go                 ; registration prompt: static
-        B       @@rp_tmo                ; motion phase: wait for the cap
+        ; quiescent?  ask the cart's own "play is not live" predicate.
+        MVI     SC_PHASE, R0
+        ANDI    #SC_PHASE_DEAD, R0
+        BNEQ    @@rp_go                 ; dead ball: the swap is invisible
 @@rp_tmo:
         MVI     RS_PTMO, R0
         CMPI    #RS_PEND_MAX, R0
@@ -483,15 +497,22 @@ RS_PENDING:
 ; RS_DISPLAY_RESET -- reassert the static half of the display state from the
 ; cart header.
 ;
-; Auto Racing is NOT Baseball here: the game scrolls the track, so the STIC
-; scroll delays $0030/$0031 are live game state, rewritten every tick by the
-; game's VBLANK ISR dance from cells $019E/$01A1 (which sit inside the CRC
-; range and image section 1).  Zeroing them here -- as the Baseball engine
-; did -- would fight the game every tick.  What IS static on this cart is
-; the border extension ($0032 from $500D = $03) and the colour-stack/border
-; cells $0028-$002C ($500F-$5013, all zero; unused in FG/BG mode but
-; harmless to reassert).  After a resync the game's own dance repaints the
-; scroll registers from the restored cells within one tick.
+; Soccer is a SCROLLING cart, so this is Auto Racing's form, not Baseball's
+; -- and it is already correct as inherited; only this comment changed.
+;
+; The pitch is wider than the screen: L_55B6 accumulates a scroll position
+; in $015D-$015F every tick and its ISR body writes $015F to the STIC
+; horizontal delay $0030.  Those cells are live sim state inside the CRC
+; range and image section 1, so zeroing $0030/$0031 here -- as the Baseball
+; engine did -- would fight the game every tick.  What IS static is the
+; border extension ($0032 from $500D = $01) and the colour stack + border
+; ($0028-$002C from $500F-$5013, all $04 = the pitch green).  After a
+; resync the cart's own dance repaints the scroll register from the
+; restored cells within one tick.
+;
+; Terminal/session screens do NOT use this routine -- see
+; UI_DISPLAY_NORMALIZE, which can kill the scroll and black the stack
+; because the sim is dead there and nothing repaints it.
 ; ---------------------------------------------------------------------------
 RS_DISPLAY_RESET:
         PSHR    R5
@@ -505,6 +526,34 @@ RS_DISPLAY_RESET:
         DECR    R2
         BNEQ    @@dr_l
         PULR    R7
+
+; ---------------------------------------------------------------------------
+; RS_CLAMP_ISR -- force the cart's saved interrupt vector, and the live one,
+; back to the EXEC default after applying a state image.
+;
+; $0160/$0161 is where L_55B6 stashes $0100/$0101 before installing the
+; cart's own ISR body, and the body copies it back unconditionally at
+; $561D.  It sits inside $015D-$01EF, so it rides in image section 1 whether
+; we want it to or not.  In a healthy machine it is always $1126 and this
+; routine is a no-op -- but a single corrupted wire byte landing there would
+; install an ARBITRARY ADDRESS as the frame interrupt handler on the next
+; tick and brick the console.  None of the existing image guards can catch
+; it: they bounds-check the POSITION, and this position is legal.
+; PORTING.md §7.2, in its code-pointer form.
+;
+; Run by host and guest alike from RS_REBASE, so it stays symmetric and
+; CRC-neutral.  Clobbers R0.
+; ---------------------------------------------------------------------------
+RS_CLAMP_ISR:
+        DIS
+        MVII    #EXEC_ISR_DEF AND $FF, R0
+        MVO     R0,     SC_ISR_SAVE
+        MVO     R0,     $100
+        MVII    #EXEC_ISR_DEF SHR 8, R0
+        MVO     R0,     SC_ISR_SAVE+1
+        MVO     R0,     $101
+        EIS
+        MOVR    R5,     R7
 
 ; RS_CLR_CRC -- invalidate every record in the ring.
 ;
@@ -530,12 +579,16 @@ RS_CLR_CRC:
 ; IMG_GET -- R0 = image byte at position R1.  Preserves R2, R3.
 ; IMG_PUT -- write byte R0 to image position R1.  Preserves R3.
 ; ---------------------------------------------------------------------------
+; 14 entries, deliberately the same count and the same cells Bowling used:
+; only SC_CNT2/3/4 carry state here, and the RS_SPARE* cells are always
+; zero, but keeping the layout fixed means IMG_S3/IMG_TOTAL and every
+; bounds guard stay exactly as proven (PORTING.md §7.16).
 RS_TAILTBL:
         DECLE   RNG_LO, RNG_HI
-        DECLE   BW_ARM0, BW_ARM1
-        DECLE   BW_CNT2, BW_CNT3, BW_CNT4       ; $8196-$8198
-        DECLE   BW_ARM2, BW_ARM3, BW_ARM4       ; $8199-$819B
-        DECLE   ARB_INJ, BW_PASSLEN
+        DECLE   RS_SPARE0, RS_SPARE1
+        DECLE   SC_CNT2, SC_CNT3, SC_CNT4       ; $8196-$8198
+        DECLE   RS_SPARE2, RS_SPARE3, RS_SPARE4 ; $8199-$819B
+        DECLE   RS_SPARE5, SC_PASSLEN
         DECLE   GAME_TBL_LO, GAME_TBL_HI
 
 IMG_GET:

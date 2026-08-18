@@ -1,34 +1,45 @@
-; Netcode hook segment for Bowling (Mattel 1980).
+; Netcode hook segment for NASL Soccer (Mattel 1979).
 ;
-; STATUS: header relocation, NET_START, the NET_RAND2 wrapper, and all
-; three timer shims are wired into tools/patches.py (42 words, every site
-; byte-checked against build/bowling.dis -- spikes/NOTES.md M2).  Bowling
-; has NO polled input reads (pure dispatch-only, controller-blind
-; handlers), so there is no shadow operand patch; the shadow pair below
-; is engine-shaped but vestigial.
+; STATUS: header relocation, NET_START, both RNG wrappers and all four
+; polled-input operands are wired into tools/patches.py (18 words, every
+; site byte-checked against build/soccer.dis -- spikes/NOTES.md M2).  This
+; is the smallest patch map of any port in the family: Soccer makes ZERO
+; timer-API calls, so there are no arm/stop shims and no arm flags.
 ;
 ; The cart header's timer-table pointer ($5002) is patched to
-; NEW_TIMER_TBL.  Bowling's ORIGINAL table has NO music entry (the only
-; port so far without one -- all sound is X_PLAY_SFX2 streams driven from
-; the per-pass sound update, never the note timer).  Entry 0 of the NEW
-; table is still a stopped X_MUSIC_TICK: if any EXEC path ever re-arms
-; "the first table entry" for a note, it must land on a music slot, not
-; on MASTER_TICK's countdown.  Entry 1 is our master dispatcher, every
-; pass.
+; NEW_TIMER_TBL.  Entry 0 stays the EXEC music note timer, stopped, exactly
+; as the cart's original table has it -- the music system re-arms "the first
+; table entry" through the header pointer with per-note durations, so it
+; must never land on MASTER_TICK's countdown.  Entry 1 is our master
+; dispatcher, every pass.
 ;
-; The original five game entries (table $5025, slots 4 words apart):
-;   slot 0  $564F  int 1   approach/spotter animation
-;   slot 1  $5125  int 1   ball-roll setup (one-shot, stops itself)
-;   slot 2  $524E  int 2   ball motion (10 Hz)
-;   slot 3  $592E  int 3   pin motion (6.66 Hz)
-;   slot 4  $5F9C  int 5   sweep sequencer (4 Hz)
-; BW_GAME_TICK reproduces all five, in table order, each on its own
-; virtualized arm flag + countdown so a lockstep stall freezes every
-; cadence atomically.  Reload semantics match the real EXEC exactly
-; (fire when the decremented countdown hits 0, reload to the full
-; interval): entries 2/3/4 pace gameplay-visible motion (ball speed!),
-; where frog-bog's fire-on-negative approximation would be a visible
-; 50/33/20% slowdown.
+; The original four game entries (table $501C, slots 4 words apart):
+;   slot 1  $5042  int 1     scroll + ISR dance, sprites, the polled input
+;                            read, and the cart's own X_SCAN call
+;   slot 2  $5AB8  int 2     loose-ball motion
+;   slot 3  $505F  int 5     match clock + scoreboard
+;   slot 4  $503A  int $14   AI teammates (both RNG kinds)
+; SC_GAME_TICK reproduces all four, in the original table's order, each on
+; its own virtualized countdown so a lockstep stall freezes every cadence
+; atomically.  Reload semantics match the real EXEC exactly (fire when the
+; decremented countdown hits 0, reload to the FULL interval): entry 2 paces
+; ball motion and entry 3 the match clock, where the fire-on-negative
+; approximation would be a visible 33% / 20% slowdown (PORTING.md §7.24).
+;
+; ** TWO HAZARDS UNIQUE TO THIS CART -- read before editing anything here. **
+;
+; 1. Entry 1 calls X_SCAN itself, at $5058.  The scan therefore runs twice
+;    per pass, and $035D must be re-nulled BEFORE SC_GAME_TICK as well as
+;    after it; otherwise the cart's own scan dispatches real local input
+;    straight into game code from inside our tick.
+;
+; 2. Entry 1's scroll routine L_55B6 installs the cart's own ISR and then
+;    SPINS ON IT ($55E3: EIS / MVI $0166 / SARC / BC).  Every path that
+;    reaches SC_GAME_TICK must have interrupts enabled, or the console hard-
+;    locks.  No prior port has a mainline spin that depends on the ISR.
+;    Audit every DIS you add; the ones here (NET_RAND1/2, the stall
+;    injector's $0102 save/restore) are all balanced and all complete before
+;    the tick is entered.
 
         ORG     $6000
 
@@ -40,14 +51,17 @@ NEW_TIMER_TBL:
         DECLE   $00, $00                ; terminator
 
 ; ---------------------------------------------------------------------------
-; NET_START -- patched start-of-game vector ($5004, original target $5B84).
+; NET_START -- patched start-of-game vector ($5004, original target $506A).
 ; Runs after the title screen, before the EXEC main loop starts (the EXEC
 ; jumps here with R5 = $108F), so netcode RAM is initialized before the
-; first MASTER_TICK.  Falls through to the original .START, which
-; immediately STOP-alls the five slots (via BW_STOP_SHIM) and enters the
-; registration prompts -- so the arm flags here just need to be sane, and
-; the countdowns must hold their FULL intervals (the frog-bog seeding
-; lesson) so a later arm fires on the real cadence.
+; first MASTER_TICK.  Falls through to the original .START.
+;
+; The countdowns must be seeded to their FULL intervals, not left at RAM's
+; zero fill.  Real EXEC timer semantics are "N passes between fires, first
+; fire N passes after arming", and a zero countdown fires on the very first
+; tick -- which on Frog Bog collapsed a 3-minute round into ~30 seconds
+; before a playtest caught it.  Here it would run the 45:00 match clock
+; 20x fast and the ball at 2x.
 ; ---------------------------------------------------------------------------
 NET_START:
         PSHR    R5                      ; EXEC main-loop return
@@ -59,15 +73,15 @@ NET_START:
         BNEQ    @@zero
         MVII    #SPIKE_DELAY, R0        ; virt-dispatch delay depth (spike knob)
         MVO     R0,     DELAY_EN
-        ; All five entries disarmed (matches the post-.START state --
-        ; .START's stop-all runs before the first dispatch pass anyway),
-        ; countdowns at full interval for their first arm.
-        MVII    #BW_INT2, R0
-        MVO     R0,     BW_CNT2
-        MVII    #BW_INT3, R0
-        MVO     R0,     BW_CNT3
-        MVII    #BW_INT4, R0
-        MVO     R0,     BW_CNT4
+        ; All four game entries are always armed (the cart never calls the
+        ; timer API), so there is nothing to arm -- just the countdowns, at
+        ; full interval, matching what the EXEC loads from the header.
+        MVII    #SC_INT2, R0
+        MVO     R0,     SC_CNT2
+        MVII    #SC_INT3, R0
+        MVO     R0,     SC_CNT3
+        MVII    #SC_INT4, R0
+        MVO     R0,     SC_CNT4
         ; Seat defaults for local builds: seat 0 of a 2-player game.  The
         ; netplay path overwrites both from the START payload.
         MVII    #2,     R0
@@ -96,16 +110,17 @@ NET_START:
         JSR     R5,     SES_MAIN        ; login/lobby; arms NET_ACTIVE or not
     ENDI
         PULR    R5
-        J       BW_START
+        J       SC_START
 
 ; NET_NULL_TBL: handed to the EXEC scan (via $035D) while dispatch is
 ; virtualized so its event dispatch resolves null pointers and never calls
 ; game code from real local input.  Zeros on both sides of the base cover
-; negative slot indexes.  All seven real $035D installs are traced (NOTES
-; M2): five distinct tables ($5051 approach, $503D return/score, $5047
-; aim, $505B registration, $1906 EXEC null), two installed from inside
-; dispatched handlers -- all handled generically by the null/adopt/replay
-; machinery.
+; negative slot indexes.
+;
+; Soccer installs $035D exactly ONCE, at $50A1, with the constant $5869, and
+; never changes it (spikes/NOTES.md M2 #5) -- so GAME_TBL is a constant and
+; the adopt/replay machinery has only ever one table to restore.  That is
+; also what makes the re-null-before-tick fix for the in-tick X_SCAN safe.
 NET_NULL_TBL:
         DECLE   0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         DECLE   0, 0, 0, 0, 0, 0, 0, 0, 0, 0
@@ -119,9 +134,18 @@ MASTER_TICK:
         PSHR    R5
     IF STALL_N <> 0
         ; Stall injector (spike c): every 64th pass, busy-spin ~STALL_N
-        ; frames INSIDE the dispatch.  Bowling's only game ISR is a
-        ; one-shot at game over that restores $1126 itself (M2) -- no
-        ; dance to respect.
+        ; frames INSIDE the dispatch (mainline).  The ISR keeps firing but
+        ; $0102 sits at 0 mid-pass, so it takes its skip path: display and
+        ; PLAY_NOTE continue, object motion and the rest of the pass freeze.
+        ; That is exactly how a network-wait stall behaves; a skip-dispatch
+        ; stall is WRONG (object motion would run on).
+        ;
+        ; Stalling HERE, at the top of the tick, is what makes it safe with
+        ; respect to the cart's scroll dance: L_55B6 installs the game ISR,
+        ; waits for it and restores the EXEC's vector all inside $5042,
+        ; which SC_GAME_TICK has not called yet.  The dance is therefore
+        ; never in flight while we spin, and $0101 is the EXEC default
+        ; throughout.  Do not move this below SC_GAME_TICK.
         MVI     FRM_CTR, R0
         INCR    R0
         ANDI    #$3F,   R0
@@ -148,17 +172,15 @@ MASTER_TICK:
         PULR    R7
 @@mt_local:
     ENDI
-        JSR     R5,     UPDATE_SHADOW   ; engine-shaped; no cart read exists
+        JSR     R5,     UPDATE_SHADOW
     IF SPIKE_RECORD <> 0
         JSR     R5,     REC_CAPTURE     ; log the live cells for this tick
     ENDI
     IF SPIKE_VIRT <> 0
-        ; Virtualized local dispatch, turn-arbitered: ARB_COMPUTE picks
-        ; the single controlling seat from sim state (identical on every
-        ; console by lockstep), or runs the '# BOWLERS' injector.  Only
-        ; that seat's ring events replay -- Bowling's handlers accept
-        ; either controller, so suppression is what keeps a remote
-        ; player's disc press from setting the active bowler's curve.
+        ; Virtualized local dispatch.  BOTH seats replay, every tick: there
+        ; is no turn arbiter on this cart (see ram.asm) because the shared
+        ; action handler branches on the controller index and the two teams
+        ; play simultaneously.
         JSR     R5,     VIRT_CAPTURE
         JSR     R5,     LS_TBL_ADOPT
         MVI     GAME_TBL_HI, R1
@@ -167,17 +189,26 @@ MASTER_TICK:
         BEQ     @@mt_no_tbl
         MVO     R1,     $35D
 @@mt_no_tbl:
-        JSR     R5,     ARB_COMPUTE     ; ARB_SEAT := controlling seat / $FF
         JSR     R5,     SHADOW_FROM_RINGS
-        MVI     ARB_SEAT, R0
-        CMPI    #$FF,   R0
-        BEQ     @@mt_nodisp             ; injector owned this tick
-        MVO     R0,     VD_SIDE
-        JSR     R5,     LS_VDISPATCH    ; the ONE controlling seat
-@@mt_nodisp:
+        CLRR    R0
+        MVO     R0,     VD_SIDE         ; seat 0 -> $011F / MOB $031D
+        MVO     R0,     VD_CTRL
+        JSR     R5,     LS_VDISPATCH
+        MVII    #1,     R0
+        MVO     R0,     VD_SIDE         ; seat 1 -> $0120 / MOB $0335
+        MVO     R0,     VD_CTRL
+        JSR     R5,     LS_VDISPATCH
+        ; Re-null BEFORE the tick.  Timer entry 1 calls X_SCAN itself at
+        ; $5058; with the real table live that scan would dispatch REAL
+        ; LOCAL input into game code from inside our tick, desyncing on the
+        ; first press.  See the hazard note at the top of this file.
+        JSR     R5,     LS_TBL_ADOPT
+        MVII    #NET_NULL_TBL+4, R0
+        MVO     R0,     $35D
     ENDI
-        JSR     R5,     BW_GAME_TICK
+        JSR     R5,     SC_GAME_TICK
     IF SPIKE_VIRT <> 0
+        JSR     R5,     SC_POSSESSION   ; ARB_SEAT for NAME_DRAW (display only)
         JSR     R5,     LS_TBL_ADOPT
         MVII    #NET_NULL_TBL+4, R0
         MVO     R0,     $35D
@@ -199,166 +230,79 @@ MASTER_TICK:
         PULR    R7
 
 ; ---------------------------------------------------------------------------
-; ARB_COMPUTE -- the turn arbiter (spikes/NOTES.md M2, frozen rule).
-; Sets ARB_SEAT to the seat whose input reaches the sim this tick, from
-; sim state only:
-;   registration table ($505B) live:
-;     step 0 / 2 (select game, slickness)  -> seat 0 (host)
-;     step 1 (# BOWLERS prompt)            -> $FF; the injector answers
-;                                             with NET_COUNT + ENTER
-;     step >= 3 (per-bowler weight/hand)   -> seat = BW_REG_IDX - 1
-;   any other table (play, ball rolling, score view, game over):
-;     seat = BW_UP_IDX (0-based bowler up)
-; Clobbers R0/R1.
-; ---------------------------------------------------------------------------
-ARB_COMPUTE:
-        PSHR    R5
-        MVI     GAME_TBL_LO, R0
-        CMPI    #BW_HTBL_REG AND $FF, R0
-        BNEQ    @@ac_play
-        MVI     GAME_TBL_HI, R0
-        CMPI    #BW_HTBL_REG SHR 8, R0
-        BNEQ    @@ac_play
-        ; --- registration phase
-        MVI     BW_REG_STEP, R0
-        CMPI    #1,     R0
-        BEQ     @@ac_inject
-        CMPI    #3,     R0
-        BGE     @@ac_perbowler
-        CLRR    R0                      ; steps 0/2: host
-        B       @@ac_store
-@@ac_perbowler:
-        MVI     BW_REG_IDX, R0          ; 1-based -> 0-based seat
-        DECR    R0
-        ANDI    #3,     R0
-        B       @@ac_store
-@@ac_inject:
-        MVII    #$FF,   R0
-        MVO     R0,     ARB_SEAT
-        JSR     R5,     ARB_INJECT
-        PULR    R7
-@@ac_play:
-        MVI     BW_UP_IDX, R0           ; 0-based bowler up
-        ANDI    #3,     R0
-@@ac_store:
-        MVO     R0,     ARB_SEAT
-        PULR    R7
-
-; ---------------------------------------------------------------------------
-; ARB_INJECT -- deterministic '# BOWLERS' answer.  While the registration
-; step counter sits at 1 (the game is showing '# BOWLERS:'), a tick
-; counter (ARB_INJ, sim state) paces two synthetic keypad events through
-; the live handler, exactly as LS_VDISPATCH would deliver them:
-;   tick 2: digit NET_COUNT  (handler stores count-1 and sets the
-;           digit-entered flag itself)
-;   tick 6: ENTER ($0B)      (advances the step machine)
-; The step leaves 1 after ENTER, so the injector self-terminates; ARB_INJ
-; is CRC'd and in the resync image tail.  Clobbers R0/R1/R2.
-; ---------------------------------------------------------------------------
-ARB_INJECT:
-        PSHR    R5
-        MVI     ARB_INJ, R0
-        INCR    R0
-        MVO     R0,     ARB_INJ
-        CMPI    #2,     R0
-        BEQ     @@ai_digit
-        CMPI    #6,     R0
-        BEQ     @@ai_enter
-        PULR    R7
-@@ai_digit:
-        MVII    #2,     R0              ; keypad events land on slot 2
-        MVO     R0,     VD_TMP
-        MVI     NET_COUNT, R0           ; digit N = R0 value N (1-based)
-        JSR     R5,     LS_VCALL
-        PULR    R7
-@@ai_enter:
-        MVII    #2,     R0
-        MVO     R0,     VD_TMP
-        MVII    #$0B,   R0              ; ENTER event value
-        JSR     R5,     LS_VCALL
-        PULR    R7
-
-; ---------------------------------------------------------------------------
-; BW_GAME_TICK -- reproduces all five original timer entries at their own
-; cadence, in the original table's order, with exact EXEC reload
-; semantics (fire on countdown == 0, reload full interval).  Shared by
-; MASTER_TICK's local path and lockstep.asm's LS_PASS.
+; SC_GAME_TICK -- reproduces all four original timer entries at their own
+; cadence, in the original table's order, with exact EXEC reload semantics
+; (fire on countdown == 0, reload full interval).  Shared by MASTER_TICK's
+; local path and lockstep.asm's LS_PASS.
+;
+; No arm flags and no arm/stop shims: the cart makes zero timer-API calls,
+; so all four entries are armed by the header and stay armed forever.
+;
+; The store-after-JSR shape is deliberate.  Frog Bog restructured this into
+; store-before-JSR and it took `make rig` from clean to zero matching CRC
+; pairs while `make det` stayed green -- the entry bodies can re-enter the
+; dispatcher's view of the countdown.
+;
 ; Clobbers R0/R1.  Returns via the caller's R5.
 ; ---------------------------------------------------------------------------
-BW_GAME_TICK:
+SC_GAME_TICK:
         PSHR    R5
-        ; Entry 0 ($564F, interval 1) -- approach/spotter animation
-        MVI     BW_ARM0, R0
-        TSTR    R0
-        BEQ     @@gt_e0_off
-        JSR     R5,     BW_TICK0
-@@gt_e0_off:
-        ; Entry 1 ($5125, interval 1) -- ball-roll setup (stops itself)
-        MVI     BW_ARM1, R0
-        TSTR    R0
-        BEQ     @@gt_e1_off
-        JSR     R5,     BW_TICK1
-@@gt_e1_off:
-        ; Entry 2 ($524E, interval 2) -- ball motion
-        MVI     BW_ARM2, R0
-        TSTR    R0
-        BEQ     @@gt_e2_off
-        MVI     BW_CNT2, R0
+        ; Entry 1 ($5042, interval 1) -- scroll + ISR dance, sprites, the
+        ; polled input read, X_SCAN.  Interval 1, so unconditional.
+        JSR     R5,     SC_TICK1
+        ; Entry 2 ($5AB8, interval 2) -- loose-ball motion
+        MVI     SC_CNT2, R0
         DECR    R0
         BNEQ    @@gt_e2_hold
-        JSR     R5,     BW_TICK2
-        MVII    #BW_INT2, R0
+        JSR     R5,     SC_TICK2
+        MVII    #SC_INT2, R0
 @@gt_e2_hold:
-        MVO     R0,     BW_CNT2
-@@gt_e2_off:
-        ; Entry 3 ($592E, interval 3) -- pin motion
-        MVI     BW_ARM3, R0
-        TSTR    R0
-        BEQ     @@gt_e3_off
-        MVI     BW_CNT3, R0
+        MVO     R0,     SC_CNT2
+        ; Entry 3 ($505F, interval 5) -- match clock + scoreboard
+        MVI     SC_CNT3, R0
         DECR    R0
         BNEQ    @@gt_e3_hold
-        JSR     R5,     BW_TICK3
-        MVII    #BW_INT3, R0
+        JSR     R5,     SC_TICK3
+        MVII    #SC_INT3, R0
 @@gt_e3_hold:
-        MVO     R0,     BW_CNT3
-@@gt_e3_off:
-        ; Entry 4 ($5F9C, interval 5) -- sweep sequencer
-        MVI     BW_ARM4, R0
-        TSTR    R0
-        BEQ     @@gt_e4_off
-        MVI     BW_CNT4, R0
+        MVO     R0,     SC_CNT3
+        ; Entry 4 ($503A, interval $14) -- AI teammates
+        MVI     SC_CNT4, R0
         DECR    R0
         BNEQ    @@gt_e4_hold
-        JSR     R5,     BW_TICK4
-        MVII    #BW_INT4, R0
+        JSR     R5,     SC_TICK4
+        MVII    #SC_INT4, R0
 @@gt_e4_hold:
-        MVO     R0,     BW_CNT4
-@@gt_e4_off:
+        MVO     R0,     SC_CNT4
         PULR    R7
 
 ; ---------------------------------------------------------------------------
-; NET_RAND2 -- canonical-RNG wrapper for the game's seven X_RAND2 call
-; sites (no X_RAND1 on this cart).  The EXEC sound engine advances the
-; shared LFSR at $035E from ISR context whenever noise SFX play (cheers,
-; pin scatter), so game logic must not read $035E directly: swap the
-; canonical (sim-space) value in, call the EXEC routine with interrupts
-; off, swap the advanced value back out.
-; Preserves R1/R2 like the underlying EXEC routine; result in R0.
+; NET_RAND1 / NET_RAND2 -- canonical-RNG wrappers for the game's five RAND
+; call sites (three X_RAND1 at $594F/$5BC9/$5FF0, two X_RAND2 at
+; $58E7/$5BD1; spikes/NOTES.md M2, all confirmed genuine JSR instructions).
+; The EXEC sound engine advances the shared LFSR at $035E from ISR context
+; whenever noise SFX play -- and this cart plays whistles and crowd cheers
+; -- so game logic must not read $035E directly: swap the canonical
+; (sim-space) value in, call the EXEC routine with interrupts off, swap the
+; advanced value back out.
+;
+; The DIS/EIS pair is balanced and completes before SC_GAME_TICK is entered,
+; so it cannot strand the scroll dance's ISR spin (hazard 2 at the top).
+; Preserves R1/R2 like the underlying EXEC routines; result in R0.
 ; ---------------------------------------------------------------------------
+NET_RAND1:
+        PSHR    R5
+        DIS
+        JSR     R5,     @@swap_in
+        JSR     R5,     X_RAND1
+        B       @@swap_out
+
 NET_RAND2:
         PSHR    R5
         DIS
-        PSHR    R1
-        PSHR    R2
-        MVI     RNG_HI, R1
-        SWAP    R1,     1
-        MVI     RNG_LO, R2
-        ADDR    R2,     R1
-        MVO     R1,     EXEC_RNG
-        PULR    R2
-        PULR    R1
+        JSR     R5,     @@swap_in
         JSR     R5,     X_RAND2
+@@swap_out:
         PSHR    R1
         MVI     EXEC_RNG, R1
         MVO     R1,     RNG_LO
@@ -368,78 +312,23 @@ NET_RAND2:
         EIS
         PULR    R7
 
-; ---------------------------------------------------------------------------
-; BW_STOP_SHIM / BW_START_SHIM / BW_SETCNT_SHIM -- wired into
-; tools/patches.py at all eleven original timer-API call sites.  Each
-; site passes R1 = the ORIGINAL header table's slot address ($5025/$5029/
-; $502D/$5031/$5035 -- stale once the table is relocated); the shims
-; dispatch on R1 to flip the matching virtualized arm flag / countdown.
-; MUST preserve R1 and R2: the .START stop-all loop at $5BA7 walks R1
-; across all five slots with R2 as its loop counter, through this shim.
-; START seeds the countdown to the full interval (real X_TIMER_START
-; semantics: first fire N passes after arming).  SETCNT ($1831) writes
-; R0 into slot 2's countdown -- the slow-motion re-arm ($5295 passes
-; R0 = 5) -- without touching the arm flag.
-; ---------------------------------------------------------------------------
-BW_STOP_SHIM:
-        CLRR    R0
-        CMPI    #BW_SLOT0, R1
-        BNEQ    @@st_1
-        MVO     R0,     BW_ARM0
-        MOVR    R5,     R7
-@@st_1: CMPI    #BW_SLOT1, R1
-        BNEQ    @@st_2
-        MVO     R0,     BW_ARM1
-        MOVR    R5,     R7
-@@st_2: CMPI    #BW_SLOT2, R1
-        BNEQ    @@st_3
-        MVO     R0,     BW_ARM2
-        MOVR    R5,     R7
-@@st_3: CMPI    #BW_SLOT3, R1
-        BNEQ    @@st_4
-        MVO     R0,     BW_ARM3
-        MOVR    R5,     R7
-@@st_4: MVO     R0,     BW_ARM4
-        MOVR    R5,     R7
-
-BW_START_SHIM:
-        MVII    #1,     R0
-        CMPI    #BW_SLOT0, R1
-        BNEQ    @@sa_1
-        MVO     R0,     BW_ARM0
-        MOVR    R5,     R7
-@@sa_1: CMPI    #BW_SLOT1, R1
-        BNEQ    @@sa_2
-        MVO     R0,     BW_ARM1
-        MOVR    R5,     R7
-@@sa_2: CMPI    #BW_SLOT2, R1
-        BNEQ    @@sa_3
-        MVO     R0,     BW_ARM2
-        MVII    #BW_INT2, R0
-        MVO     R0,     BW_CNT2
-        MOVR    R5,     R7
-@@sa_3: CMPI    #BW_SLOT3, R1
-        BNEQ    @@sa_4
-        MVO     R0,     BW_ARM3
-        MVII    #BW_INT3, R0
-        MVO     R0,     BW_CNT3
-        MOVR    R5,     R7
-@@sa_4: MVO     R0,     BW_ARM4
-        MVII    #BW_INT4, R0
-        MVO     R0,     BW_CNT4
-        MOVR    R5,     R7
-
-BW_SETCNT_SHIM:
-        CMPI    #BW_SLOT2, R1           ; only slot 2 is ever SETCNT'd ($5295)
-        BNEQ    @@sc_out
-        MVO     R0,     BW_CNT2
-@@sc_out:
+@@swap_in:
+        PSHR    R1
+        PSHR    R2
+        MVI     RNG_HI, R1
+        SWAP    R1,     1
+        MVI     RNG_LO, R2
+        ADDR    R2,     R1
+        MVO     R1,     EXEC_RNG
+        PULR    R2
+        PULR    R1
         MOVR    R5,     R7
 
 ; ---------------------------------------------------------------------------
 ; UPDATE_SHADOW -- feed the decoded-input shadow pair from the live EXEC
-; cells.  VESTIGIAL on Bowling (no cart read exists -- M2); kept
-; engine-shaped so the tick path is identical across the ports.
+; cells.  LOAD-BEARING on this cart: four patched cart operands read the
+; pair, and slot 0 of the handler table is null, so these two cells are the
+; entire movement path for both teams.
 ; ---------------------------------------------------------------------------
 UPDATE_SHADOW:
         MVI     EXEC_IN_L, R0
@@ -449,24 +338,52 @@ UPDATE_SHADOW:
         MOVR    R5,     R7
 
 ; ---------------------------------------------------------------------------
-; SHADOW_FROM_RINGS -- feed the shadow pair from the CONTROLLING seat's
-; ring at the current tick (vestigial on Bowling, but kept deterministic:
-; both cells get the arbiter seat's value; when the injector owns the
-; tick, idle).  Clobbers R0/R1/R3.
+; SHADOW_FROM_RINGS -- feed the polled pair from the per-seat rings at the
+; current tick.  PORTING.md §7.20.
+;
+; ** SEAT-ABSOLUTE, NOT SEAT-RELATIVE. **  Seat 0 always feeds SHADOW_CTRL
+; (the cell the cart reads for MOB $031D) and seat 1 always feeds
+; SHADOW_CTRL_R (MOB $0335), on BOTH consoles, regardless of which seat we
+; are.  Feeding "us" and "them" instead would make each console drive the
+; wrong team.
+;
+; This must be called from BOTH MASTER_TICK's virt path AND LS_PASS.
+; Omitting the LS_PASS call assembles, runs, and passes `make det`
+; completely clean -- det is a single process, so both "sides" read the same
+; live cells -- and fails only on a real two-console rig.  That is exactly
+; the bug Frog Bog paid for.
+;
+; Clobbers R0/R3.
 ; ---------------------------------------------------------------------------
 SHADOW_FROM_RINGS:
-        MVI     ARB_SEAT, R0
-        CMPI    #$FF,   R0
-        BNEQ    @@sf_seat
-        MVII    #$40,   R0              ; injector tick: idle
-        B       @@sf_store
-@@sf_seat:
-        SWAP    R0,     1               ; seat -> page offset (seat * $100)
-        ADDI    #SEAT_RING, R0
-        ADD     TICK_LO, R0
-        MOVR    R0,     R3
+        MVII    #SEAT_RING, R3          ; seat 0 page
+        ADD     TICK_LO, R3
         MVI@    R3,     R0
-@@sf_store:
         MVO     R0,     SHADOW_CTRL
+        MVII    #SEAT_RING + $100, R3   ; seat 1 page
+        ADD     TICK_LO, R3
+        MVI@    R3,     R0
         MVO     R0,     SHADOW_CTRL_R
+        MOVR    R5,     R7
+
+; ---------------------------------------------------------------------------
+; SC_POSSESSION -- ARB_SEAT := the seat holding the ball, for NAME_DRAW.
+; $0173 is the cart's possession cell: 0 = seat 0's controlled MOB ($031D),
+; 3 = seat 1's ($0335), $FF = loose ball (keep the previous value so the
+; highlight does not flicker on every stray touch).
+;
+; DISPLAY ONLY.  It is derived from sim state, so it is identical on every
+; console by lockstep, but it gates nothing and therefore needs no CRC or
+; resync-image entry.  Clobbers R0.
+; ---------------------------------------------------------------------------
+SC_POSSESSION:
+        MVI     SC_POSSESS, R0
+        CMPI    #$FF,   R0
+        BEQ     @@sp_out
+        TSTR    R0
+        BEQ     @@sp_store
+        MVII    #1,     R0
+@@sp_store:
+        MVO     R0,     ARB_SEAT
+@@sp_out:
         MOVR    R5,     R7

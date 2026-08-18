@@ -11,11 +11,21 @@
 ; the whole list area went).  The game itself never leaves 0-7 either --
 ; its scoreboard paints VSTR red (2) and HOME blue (1).
 
+; Colour-stack foreground is the card word's low three bits, so only the
+; eight primaries are addressable as text colour.
 C_BLACK         EQU     0               ; dimmed / unavailable
-C_BLUE          EQU     1               ; home team (1978 manual p.4, and the
-C_RED           EQU     2               ;  colours the scoreboard uses)
+C_BLUE          EQU     1
+C_RED           EQU     2
+C_TAN           EQU     3
+C_DKGREEN       EQU     4               ; the pitch colour (header $500F-$5013)
+C_GREEN         EQU     5
 C_YELLOW        EQU     6
 C_WHITE         EQU     7
+
+; Seat -> team colour is set at M2b from what the cart actually paints:
+; L_50CD XORs $0006 into seat 0's three MOB records from $031D and $0017
+; into seat 1's from $0335.  SEAT_CLR_TBL in session.asm must match what is
+; on screen -- verify it there, do not infer it here.
 
 ; UI_CLS -- blank the whole BACKTAB and reset the text colour to white.
 UI_CLS:

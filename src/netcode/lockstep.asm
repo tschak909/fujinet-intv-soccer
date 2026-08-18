@@ -258,9 +258,12 @@ LS_PASS:
         MVO     R0,     $102
         EIS
 @@ls_nf:
-        ; Bowling polls nothing (pure dispatch-only, controller-blind --
-        ; spikes/NOTES.md M2); the shadow pair is engine-shaped only, fed
-        ; from the arbiter seat's ring for determinism.
+        ; Soccer POLLS: four patched cart operands read the shadow pair, and
+        ; slot 0 of the handler table is null, so the pair is the entire
+        ; movement path.  UPDATE_SHADOW seeds it from the live cells;
+        ; SHADOW_FROM_RINGS below overwrites it with the seat-absolute ring
+        ; values, which is the call whose absence only a real two-console
+        ; rig can detect (PORTING.md §7.20).
         JSR     R5,     UPDATE_SHADOW
         ; Handler-table swap, non-destructive: the game (and EXEC) install
         ; new tables from tick code AND from dispatched handlers, so adopt
@@ -275,20 +278,31 @@ LS_PASS:
         BEQ     @@ls_no_tbl
         MVO     R1,     $35D
 @@ls_no_tbl:
-        ; Turn-arbitered virtual dispatch BEFORE the tick (replay-before,
-        ; the EXEC-loop default confirmed by the virt==hook gate at M5):
-        ; ARB_COMPUTE picks the ONE controlling seat from sim state --
-        ; identical on every console by lockstep -- or runs the
-        ; '# BOWLERS' injector.  Only that seat's ring events replay.
-        JSR     R5,     ARB_COMPUTE
+        ; Virtual dispatch BEFORE the tick (replay-before, the EXEC-loop
+        ; default confirmed by the virt==hook gate at M5).  BOTH seats
+        ; replay, every tick: there is no turn arbiter on this cart -- the
+        ; shared action handler at $587D branches on the controller index
+        ; and the two teams play simultaneously, so suppressing either seat
+        ; would drop half the input.
         JSR     R5,     SHADOW_FROM_RINGS
-        MVI     ARB_SEAT, R0
-        CMPI    #$FF,   R0
-        BEQ     @@ls_no_disp            ; injector owned this tick
-        MVO     R0,     VD_SIDE
+        CLRR    R0
+        MVO     R0,     VD_SIDE         ; seat 0 -> $011F / MOB $031D
+        MVO     R0,     VD_CTRL
         JSR     R5,     LS_VDISPATCH
-@@ls_no_disp:
-        JSR     R5,     BW_GAME_TICK    ; all five entries, arm-gated inside
+        MVII    #1,     R0
+        MVO     R0,     VD_SIDE         ; seat 1 -> $0120 / MOB $0335
+        MVO     R0,     VD_CTRL
+        JSR     R5,     LS_VDISPATCH
+        ; Re-null BEFORE the tick as well as after.  Timer entry 1 calls
+        ; X_SCAN itself at $5058, so with the real table live the cart's own
+        ; scan would dispatch REAL LOCAL input into game code from inside
+        ; our tick -- desyncing on the first press.  Safe here because
+        ; $035D is installed exactly once, at $50A1, and never changes.
+        JSR     R5,     LS_TBL_ADOPT
+        MVII    #NET_NULL_TBL+4, R0
+        MVO     R0,     $35D
+        JSR     R5,     SC_GAME_TICK    ; all four entries, always armed
+        JSR     R5,     SC_POSSESSION   ; ARB_SEAT for NAME_DRAW (display only)
         JSR     R5,     LS_TBL_ADOPT
         MVII    #NET_NULL_TBL+4, R0
         MVO     R0,     $35D
@@ -435,11 +449,12 @@ LS_PEER_LEFT:
         PULR    R7
 
 ; ---------------------------------------------------------------------------
-; NAME_DRAW -- paint the ACTIVE bowler's lobby name in their ball colour:
-; "n NAME" (n = bowler number).  Row 11 normally; row 0 in HUD builds
-; (the HUD owns row 11 there).  During registration ARB_SEAT is the
-; registrant, so the row doubles as "who is being asked".  Injector ticks
-; ($FF) keep the previous seat's row -- no flicker.
+; NAME_DRAW -- paint the name of whoever is IN POSSESSION, in their team
+; colour: "n NAME".  Row 11 normally; row 0 in HUD builds (the HUD owns
+; row 11 there).  ARB_SEAT is derived from the cart's own possession cell
+; ($0173) by SC_POSSESSION after each tick -- purely a display input on
+; this cart, gating nothing.  A loose ball ($FF) keeps the previous seat's
+; row rather than blanking it, so the row does not flicker on every touch.
 ; ---------------------------------------------------------------------------
     IF NET_HUD <> 0
 NAMEROW         EQU     0
@@ -533,17 +548,22 @@ LS_CKSUM:
         ADD     RNG_HI, R0
         SLLC    R0,     1
         ADCR    R0
-        ADD     BW_ARM0, R0
+        ; Virtualized timer tail.  Only SC_CNT2/3/4 carry state on this
+        ; cart (no arm flags -- zero timer-API sites), but the spans stay
+        ; exactly Bowling's so this tail, debug.asm's TRACE_RANGES and
+        ; resync.asm's RS_TAILTBL agree without a §7.16 bounds sweep.
+        ; The RS_SPARE cells are always zero and contribute nothing.
+        ADD     RS_SPARE0, R0
         SLLC    R0,     1
         ADCR    R0
-        ADD     BW_ARM1, R0
-        MVII    #BW_CNT2, R4            ; $8196-$819B: CNT2/3/4, ARM2/3/4
+        ADD     RS_SPARE1, R0
+        MVII    #SC_CNT2, R4            ; $8196-$819B: CNT2/3/4 + 3 spares
 @@lk_2: SLLC    R0,     1
         ADCR    R0
         ADD@    R4,     R0
-        CMPI    #BW_ARM4+1, R4
+        CMPI    #RS_SPARE4+1, R4
         BLT     @@lk_2
         SLLC    R0,     1
         ADCR    R0
-        ADD     ARB_INJ, R0
+        ADD     RS_SPARE5, R0
         PULR    R7

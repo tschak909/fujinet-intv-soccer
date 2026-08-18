@@ -6,32 +6,45 @@
 ; the STIC only partially decodes its address, so its control registers
 ; also respond at $4000, $8000 and $C000.  Nothing may live below $8080.
 ;
-; BOWLING IS THE FIRST 2-4 PLAYER PORT.  The engine is seat-indexed
-; throughout: NET_SEAT (0-3) + NET_COUNT (2-4) replace the old binary
-; NET_ROLE, the input rings are one page per seat (decoded at
-; SEAT_RING + seat*$100, keypad at SEAT_KP + seat*$100), watermarks are
-; per remote seat, and a turn ARBITER decides each tick which single
-; seat's events reach the sim (Bowling's handlers are controller-blind
-; -- spikes/NOTES.md M2 -- so unsuppressed off-turn input would corrupt
-; the active bowler's throw).  N=2 runs the identical generalized path.
+; The engine is seat-indexed throughout (inherited from Bowling, the first
+; 2-4 player port): NET_SEAT + NET_COUNT replace the old binary NET_ROLE,
+; the input rings are one page per seat (decoded at SEAT_RING + seat*$100,
+; keypad at SEAT_KP + seat*$100), and watermarks are per remote seat.
+;
+; SOCCER IS STRICTLY 2 SEATS, AND THE TURN ARBITER IS GONE.  Bowling needed
+; it because its handlers are controller-blind, so any seat's disc press
+; would have set the active bowler's curve.  Soccer's shared action handler
+; branches on the controller index the dispatch passes ($5886 TSTR R1) and
+; both teams play at once, so there is nothing to arbitrate and suppressing
+; either seat would drop half the input.  Both seats replay every tick.
 
 NET_RAM         EQU     $8080   ; base of netcode state (zeroed by NET_START)
 NET_RAM_SIZE    EQU     $0180   ; $8080-$81FF zeroed at start
 
-; --- Virtualized game timer state (all five entries are start/stopped by
-; the cart -- 11 API sites, spikes/NOTES.md M2 -- so all five have arm
-; flags; entries 2/3/4 have countdowns; 0/1 are interval 1).  ALL of these
-; are sim state: in the CRC tail AND the resync image tail (frog-bog left
-; its arm flags out of both; with 11 arm/stop sites Bowling must not).
-BW_ARM0         EQU     $8102   ; approach/spotter entry armed
-RS_SPARE        EQU     $8103   ; resync image tail padding (always 0)
-BW_ARM1         EQU     $810F   ; ball-roll-setup entry armed
-BW_ARM2         EQU     $8199   ; ball-motion entry armed
-BW_ARM3         EQU     $819A   ; pin-motion entry armed
-BW_ARM4         EQU     $819B   ; sweep-sequencer entry armed
-BW_CNT2         EQU     $8196   ; countdown, entry 2 (interval 2)
-BW_CNT3         EQU     $8197   ; countdown, entry 3 (interval 3)
-BW_CNT4         EQU     $8198   ; countdown, entry 4 (interval 5)
+; --- Virtualized game timer state ------------------------------------------
+; Soccer makes ZERO timer-API calls, so all four game entries are always
+; armed: no arm flags, only the three countdowns for intervals 2/5/$14.
+; These ARE sim state -- CRC tail, debug.asm TRACE_RANGES and the resync
+; image tail must all agree about them.
+;
+; The countdowns deliberately sit at the addresses Bowling used for
+; BW_CNT2/3/4, and Bowling's arm-flag and arbiter cells are redeclared here
+; as always-zero spares rather than being reclaimed.  That keeps every
+; IMG_* constant, every resync bounds guard and the 14-entry RS_TAILTBL
+; byte-identical to the layout Bowling proved, at a cost of seven dead wire
+; bytes in a once-per-resync event.  PORTING.md §7.16 is the lesson being
+; bought off here: the last tail growth silently broke a hardcoded bounds
+; check and only the m4 verdict noticed.  If the tail ever genuinely has to
+; grow, do the full sweep then.
+SC_CNT2         EQU     $8196   ; countdown, entry 2 (interval 2, ball motion)
+SC_CNT3         EQU     $8197   ; countdown, entry 3 (interval 5, match clock)
+SC_CNT4         EQU     $8198   ; countdown, entry 4 (interval $14, AI)
+RS_SPARE0       EQU     $8102   ; ] always zero: kept only so the image tail
+RS_SPARE        EQU     $8103   ; ] layout and every bounds constant stay
+RS_SPARE1       EQU     $810F   ; ] exactly as Bowling proved them
+RS_SPARE2       EQU     $8199
+RS_SPARE3       EQU     $819A
+RS_SPARE4       EQU     $819B
 
 DELAY_EN        EQU     $8105   ; virt-dispatch delay depth in game ticks
                                 ;  (0 = same-tick dispatch, stock feel)
@@ -106,24 +119,26 @@ VD_PREV         EQU     $80C5
 VD_KP           EQU     $80C6
 VD_KPPRE        EQU     $80C7
 
-; --- 2-4 player seat state ------------------------------------------------
-NET_COUNT       EQU     $819D   ; players this match (2-4; local spikes: 2)
-ARB_SEAT        EQU     $819E   ; controlling seat this tick (recomputed
-                                ;  from sim state every tick; $FF = the
-                                ;  injector owns the tick, nobody dispatches)
-ARB_INJ         EQU     $819F   ; '# BOWLERS' auto-inject sequencer counter.
-                                ;  SIM STATE: in the CRC tail and the
-                                ;  resync image tail (PORTING.md §7.16 --
-                                ;  sweep the bounds when the tail grows)
+; --- Seat state ------------------------------------------------------------
+NET_COUNT       EQU     $819D   ; players this match (always 2 on this cart)
+ARB_SEAT        EQU     $819E   ; DISPLAY ONLY on this cart: the seat holding
+                                ;  the ball, derived from $0173 after each
+                                ;  tick so NAME_DRAW can highlight whoever is
+                                ;  in possession.  It gates NOTHING in the
+                                ;  sim -- see the arbiter note at the top --
+                                ;  and being purely derived it needs no CRC
+                                ;  or image entry.
+RS_SPARE5       EQU     $819F   ; was Bowling's ARB_INJ; always zero here
 SEAT_WM         EQU     $81A0   ; 4 x [wm_lo, wm_hi] per-seat remote input
                                 ;  watermarks ($81A0-$81A7); own seat unused
-VD_CTRL         EQU     $81A8   ; controller index passed to handlers in R1
-                                ;  (constant 0 on this cart: handlers are
-                                ;  controller-blind -- M2)
-ARB_TMP         EQU     $81A9   ; arbiter scratch
+VD_CTRL         EQU     $81A8   ; controller index passed to handlers in R1.
+                                ;  LOAD-BEARING here: it tracks VD_SIDE, and
+                                ;  the shared action body at $587D branches
+                                ;  on it ($5886 TSTR R1) to pick $011F/$031D
+                                ;  vs $0120/$0335.
+ARB_TMP         EQU     $81A9   ; possession-derivation scratch
 ROOM_CNT        EQU     $81AA   ; pre-match waiting-room member count
-                                ;  (0/1 = browsing the lobby, 2-4 = in a
-                                ;  forming room)
+                                ;  (0/1 = browsing the lobby, 2 = full room)
 ROOM_HOST       EQU     $81AB   ; 1 = we are roster slot 0 (ENTER sends GO)
 LEFT_SEAT       EQU     $81AC   ; seat of whoever ended the match (PEER_LEFT)
 LEFT_NAME       EQU     $81B0   ; leaver's name for the terminal screen (8+NUL)
@@ -175,11 +190,16 @@ OWN_CRC         EQU     $8C00   ; 8 x [tick_lo, tick_hi, crc_lo, crc_hi]
 
 TRACE_RING      EQU     $9000   ; 256 x 2-byte per-tick state checksums
 
-; Bowling POLLS NOTHING: zero $011F-$0124 references in the whole cart
-; (spikes/NOTES.md M2).  The decoded shadow pair is vestigial here --
-; UPDATE_SHADOW/SHADOW_FROM_RINGS keep it engine-shaped and deterministic,
-; but no cart operand points at it and no patch targets it.
-SHADOW_CTRL     EQU     $8140   ; virtual $011F (left decoded input)
-SHADOW_CTRL_R   EQU     $8141   ; virtual $0120 (right decoded input)
+; Soccer POLLS, and the polls are what actually move the players: slot 0 of
+; the handler table is NULL, so no disc event reaches the sim through the
+; dispatch at all (spikes/NOTES.md M2 #2).  Four cart operands are patched to
+; point here, and both UPDATE_SHADOW and SHADOW_FROM_RINGS are load-bearing.
+;
+; ** THE PAIR MUST STAY CONSECUTIVE. **  The free-play read at $57F0 sets up
+; #$011F as a POINTER and walks it with `INCR R2` to reach the second seat,
+; so one patched immediate serves both cells.  Separating $8140/$8141 would
+; send seat 1's poll into whatever happened to land at $8141.
+SHADOW_CTRL     EQU     $8140   ; virtual $011F (left decoded input, seat 0)
+SHADOW_CTRL_R   EQU     $8141   ; virtual $0120 (right decoded input, seat 1)
 SHADOW_RAW_L    EQU     $8142   ; virtual $01FF (left port, active low)
 SHADOW_RAW_R    EQU     $8143   ; virtual $01FE (right port)
