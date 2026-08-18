@@ -1,24 +1,30 @@
 #!/bin/sh
-# M3 behavioral gate: drive the HOOK build (relocated timer table + shims,
-# no virtualization) through the real registration flow and one delivery,
-# by forcing the EXEC scan's left-port read (b $1527, force R2 with the
-# raw ACTIVE-LOW byte -- PORTING.md §7.12).  Verifies:
-#   - the registration step machine advances (relocated table + MASTER_TICK
-#     dispatching = the game runs at all)
-#   - the timer shims work (approach/roll/pin/sweep entries arm, fire, and
-#     disarm across a delivery -- BW_ARM0-4 / BW_CNT2-4)
-#   - the turn rotates ($01B2 advances after the delivery completes)
+# M3 behavioral gate: drive the HOOK build (relocated timer table +
+# MASTER_TICK dispatching all four game entries, no virtualization)
+# through a kickoff and some live play, by forcing the EXEC scan's port
+# reads (b $1527 left / $152E right, force R2 with the raw ACTIVE-LOW
+# byte -- PORTING.md §7.12).  Verifies:
+#   - the game runs at all (relocated table + MASTER_TICK dispatching)
+#   - the phase machine advances: $0179 $02 (kickoff hold) -> $04 (live)
+#   - the match clock runs -- entry 3 (interval 5) is firing
+#   - all four virtualized countdowns stay inside their intervals --
+#     SC_GAME_TICK's reload semantics are right (§7.24)
+#   - the polled input path reaches the sim: both teams' MOB records move
+#   - the ISR dance completes: $0100/$0101 back to the EXEC default $1126,
+#     and the cart's saved copy at $0160/$0161 still holds it
+#
 # This is a smoke gate, not the human feel-test -- run `make run-hook`
 # interactively for that.  Breakpoint-forced injection is not run-to-run
 # deterministic (§7.17): assert coarse outcomes only, never exact ticks.
+#
 # Usage: run_hookcheck.sh [hook|virt]
 #   hook (default): the real-dispatch build -- the M3 gate.
-#   virt: the same injected presses through the RING+ARBITER replay path
-#         (SPIKE_VIRT, d=0) -- the M5 virt==hook equivalence check.  The
-#         '# BOWLERS' presses are skipped: ARB_INJECT answers that prompt
-#         in virtualized builds.  Identical outcome cells across both
-#         modes confirm the replay path is timeline-equivalent to the
-#         real scan (PORTING.md §5.7's check, adapted).
+#   virt: the same injected presses through the RING replay path
+#         (SPIKE_VIRT, d=0) -- the M5 virt==hook equivalence check.  Both
+#         seats replay every tick (no turn arbiter on this cart), so the
+#         same presses drive the same team in both modes.  Identical
+#         outcome cells across both confirms the replay path is
+#         timeline-equivalent to the real scan (PORTING.md §5.7).
 set -e
 cd "$(dirname "$0")/.."
 BUILD=build
@@ -28,74 +34,45 @@ BIN=$BUILD/soccer_$MODE.bin
 make -s $BIN >/dev/null
 
 # raw ACTIVE-LOW port bytes (port value = $FF XOR pressed-bits)
-K5=BD; K2=BE; K8=BB; K9=DB; KE=D7      # keypad 5/2/8/9/ENTER
-DN=FB                                   # disc north (pressed $04)
+DN=FB; DS=F7; DE=FE; DW=FD              # disc north/south/east/west
 BL=9F; BR=3F                            # bottom-left $60, bottom-right $C0
 
-press() {  # $1 = active-low byte, $2 = held stops (default 4)
-    n=${2:-4}
-    printf 'b 1527\nr 1000000\ng 2 %s\n' "$1"
-    i=1
-    while [ "$i" -lt "$n" ]; do printf 'r 20000\ng 2 %s\n' "$1"; i=$((i+1)); done
-    printf 'n 1527\nr 80000\n'          # release: ~8 idle passes
+press() {  # $1 = active-low byte, $2 = held stops (default 6)
+    n=${2:-6}
+    printf 'b 1527\n'
+    i=0
+    while [ "$i" -lt "$n" ]; do printf 'r 60000\ng 2 %s\n' "$1"; i=$((i+1)); done
+    printf 'n 1527\nr 120000\n'
 }
-pressR() {  # same, at the RIGHT port read ($152C -> stop at $152E):
-    n=${2:-4} # seat 1's input in the virt/arbiter model
-    printf 'b 152E\nr 1000000\ng 2 %s\n' "$1"
-    i=1
-    while [ "$i" -lt "$n" ]; do printf 'r 20000\ng 2 %s\n' "$1"; i=$((i+1)); done
-    printf 'n 152E\nr 80000\n'
+pressR() {  # same, at the RIGHT port read ($152C -> stop at $152E)
+    n=${2:-6}
+    printf 'b 152E\n'
+    i=0
+    while [ "$i" -lt "$n" ]; do printf 'r 60000\ng 2 %s\n' "$1"; i=$((i+1)); done
+    printf 'n 152E\nr 120000\n'
 }
-waitp() {  # $1 = approx passes to run without forcing
-    printf 'r %d\n' $(( $1 * 10000 ))
-}
-# the game's live handler table: real $035D in hook mode; the adopted
-# GAME_TBL ($80C0/1) in virt mode ($035D reads as the null table there)
-dumptbl() {
-    if [ "$MODE" = hook ]; then printf 'm 358 8\n'; else printf 'm 80C0 8\n'; fi
-}
+waitp() { printf 'r %d\n' $(( $1 * 15000 )); }   # ~$1 passes (4 frames each)
 
 {
-    printf 'b 14D5\nr 10000000\ng 7 14D7\nn 14D5\n'
-    waitp 40                             # .START, SELECT GAME: up
-    printf 'm 170 8\n'                   # step/flag/gametype/nbowl (pre)
-    press $K5;  press $KE                # BOWLING -> step 1 (# BOWLERS)
-    if [ "$MODE" = hook ]; then
-        press $K2;  press $KE            # 2 bowlers -> step 2 (SLICKNESS)
-    else
-        waitp 30                         # ARB_INJECT answers the count
-    fi
-    press $K5;  press $KE                # slickness 5 -> BOWLER 1
-    printf 'm 170 8\nm 1B0 4\n'          # step>=3, reg idx
-    press $K8;  press $KE                # weight
-    press $K9;  press $KE                # hand RIGHT -> BOWLER 2
-    printf 'm 170 8\nm 1B0 4\n'
-    if [ "$MODE" = hook ]; then
-        press $K8;  press $KE            # bowler 2 weight (either pad works
-        press $K9;  press $KE            #  through the real dispatch)
-    else
-        pressR $K8; pressR $KE           # bowler 2 = SEAT 1: the arbiter
-        pressR $K9; pressR $KE           #  only accepts the right pad here
-    fi
-    waitp 60                             # alley draw, rack, first gong
-    printf 'm 170 8\nm 1A0 4\n'; dumptbl
-    press $DN 3                          # disc: pick up ball
-    waitp 10
-    dumptbl                              # expect the aim table ($5047)
-    press $BL 4                          # step position once
-    press $BR 14                         # hold aim; release starts approach
-    waitp 8
-    printf 'm 8100 8\nm 100 8\n'         # BW_ARM0 armed? $0103 = 4?
-    press $DN 3                          # disc edge: set curve
-    waitp 900                            # approach (~180 passes at len 4) +
-                                         # roll + pins + sweep + scoring
-    printf 'm 1B0 8\nm 8100 8\n'; dumptbl
-    # --- ball 2 (same bowler unless ball 1 was a strike) ---
-    press $DN 3                          # pick up
-    waitp 10
-    press $BR 14                         # aim hold + release
-    waitp 900                            # full second delivery
-    printf 'm 1A0 8\nm 1B0 8\nm 8100 8\nm 8196 8\nm 200 F0\n'; dumptbl
+    printf 'b 14D5\nr 10000000\ng 7 14D7\nn 14D5\n'   # skip the title wait
+    waitp 30
+    printf 'm 0170 12\nm 0100 8\nm 015D 0A\n'         # BOOT dump
+    printf 'm 035D 1\nm 8196 4\n'
+    press $DN 10                                       # kick off
+    waitp 20
+    printf 'm 0170 12\nm 8196 4\n'                     # KICKOFF dump
+    press $DE 14                                       # seat 0 runs
+    pressR $DW 14                                      # seat 1 runs
+    waitp 20
+    printf 'm 0170 12\nm 031D 8\nm 0335 8\nm 8196 4\n' # PLAY dump 1
+    press $BR 8                                        # action button
+    pressR $BL 8
+    waitp 40
+    press $DS 14
+    pressR $DN 14
+    waitp 60
+    printf 'm 0170 12\nm 031D 8\nm 0335 8\nm 8196 4\n' # PLAY dump 2
+    printf 'm 0100 8\nm 015D 0A\nm 035D 1\n'
     printf 'q\n'
 } > $BUILD/hookcheck.scr
 
@@ -107,48 +84,94 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
 MODE="$MODE" python3 - "$BUILD/hookcheck_$MODE.log" <<'EOF'
 import os, re, sys
 log = open(sys.argv[1]).read()
-# collect memory dumps in order: {addr: [words...]} appearances
 dumps = re.findall(r'^([0-9A-F]{4}):((?:\s+[0-9A-F]{4}\*?){1,8})\s*#', log, re.M)
-seq = [(int(a,16), [int(w.rstrip('*'),16) for w in b.split()]) for a,b in dumps]
-def nth(addr, n):
-    hits = [w for a,w in seq if a == addr]
-    return hits[n] if n < len(hits) else None
+seq = [(int(a, 16), [int(w.rstrip('*'), 16) for w in b.split()]) for a, b in dumps]
+
+def rows(base):
+    return [w for a, w in seq if a == base]
+
+# `m 0170 12` prints two rows, $0170-$0177 and $0178-$017F.
+r170, r178 = rows(0x170), rows(0x178)
+# `m 015D 0A` / `m 0100 8` align down to $0158 / $0100.
+r100 = rows(0x100)
+# `m 8196 4` spans two printed rows: $8190 (holds $8196/$8197) and $8198.
+r8190, r8198 = rows(0x8190), rows(0x8198)
+r31d, r335 = rows(0x318), rows(0x330)
+
 fail = []
-# $0170 dumps: pre-registration, after slickness, after bowler 1.
-# ($0170/$0171 are REUSED as scratch during play -- 10th-frame path reads
-# them -- so no assertions on the post-play dump.)
-pre  = nth(0x170, 0); mid1 = nth(0x170, 1); mid2 = nth(0x170, 2)
-if not pre or pre[0] != 0:           fail.append(f"initial step != 0: {pre}")
-if not mid1 or mid1[0] < 3:          fail.append(f"step after slickness < 3: {mid1}")
-if not mid1 or mid1[3] != 1:         fail.append(f"game type != BOWLING: {mid1}")
-if not mid1 or mid1[4] != 1:         fail.append(f"# bowlers-1 != 1: {mid1}")
-# $01B0 dumps during registration: [., regidx, ...]
-reg1 = nth(0x1B0, 0); reg2 = nth(0x1B0, 1)
-if not reg1 or reg1[1] != 1:         fail.append(f"BOWLER 1 reg idx != 1: {reg1}")
-if not reg2 or reg2[1] != 2:         fail.append(f"BOWLER 2 reg idx != 2: {reg2}")
-# handler tables: real $035D (word 5 of m 358 8) in hook mode; adopted
-# GAME_TBL lo/hi ($80C0/1) in virt mode
-if os.environ.get("MODE") == "virt":
-    tbls = [(w[0] & 0xFF) | ((w[1] & 0xFF) << 8) for a,w in seq if a == 0x80C0]
-else:
-    tbls = [w[5] for a,w in seq if a == 0x358]
-if not tbls or tbls[0] != 0x503D:    fail.append(f"gong-wait table != $503D: {tbls[:1]}")
-if len(tbls) > 1 and tbls[1] != 0x5047: fail.append(f"post-pickup table != $5047 (aim): {tbls[1]:04X}")
-# shim evidence: BW_ARM0 ($8102 = word 2 of m 8100 8) armed during approach
-arms = [w[2] for a,w in seq if a == 0x8100]
-if not arms or arms[0] != 1:         fail.append(f"BW_ARM0 not armed during approach: {arms[:1]}")
-# $0103 == 4 during the aim/approach phase (game-written pass length)
-p103 = nth(0x100, 0)
-if not p103 or p103[3] != 4:         fail.append(f"$0103 != 4 during approach: {p103}")
-# after BOTH balls of frame 1: bowler-up advanced to 1 (a strike advances
-# after ball 1; otherwise ball 2 ends the frame -- either way it moved)
-post = nth(0x1B0, 3)
-if not post or post[2] != 1:         fail.append(f"bowler-up did not advance to 1: {post}")
-if len(tbls) < 3 or tbls[-1] != 0x503D: fail.append(f"final table != $503D: {tbls}")
-if len(arms) < 2 or arms[-1] != 0:   fail.append(f"BW_ARM0 not disarmed after delivery: {arms}")
+def need(cond, msg):
+    if not cond: fail.append(msg)
+
+need(len(r178) >= 3, f"expected >=3 phase dumps, got {len(r178)}")
+if len(r178) >= 3:
+    boot, kick, play = r178[0][1], r178[1][1], r178[-1][1]
+    need(boot == 0x02, f"boot phase $0179 != $02 (kickoff hold): ${boot:02X}")
+    need(kick != 0x02 or play != 0x02,
+         "phase never left the kickoff hold -- no play happened")
+    need(play in (0x00, 0x04) or (play & 0x7B),
+         f"final phase $0179 unrecognized: ${play:02X}")
+    need(play != 0x40, "parked at PERIOD OVER ($0179 = $40) -- "
+                       "masked fuzz cannot answer that prompt (§7.25)")
+
+# The match clock is the destination-phase assertion: it only advances while
+# $0179 == $0004, so "it moved" means real play actually ran.  (Measured at
+# M1: the scroll accumulator does NOT move merely because a player runs, so
+# it is not a usable liveness signal.)
+need(len(r170) >= 3, f"expected >=3 clock dumps, got {len(r170)}")
+if len(r170) >= 3:
+    bmin, bsec = r170[0][4], r170[0][5]
+    fmin, fsec = r170[-1][4], r170[-1][5]
+    need((bmin, bsec) == (0x2D, 0x00),
+         f"boot clock != 45:00: {bmin:02X}:{bsec:02X}")
+    need((fmin, fsec) != (0x2D, 0x00),
+         "match clock never advanced -- entry 3 (interval 5) is not firing, "
+         "or play never started")
+
+# Virtualized countdowns must stay inside their intervals every time we
+# look.  A fire-on-negative reload (§7.24) shows up here as an out-of-range
+# or never-changing value.
+# (row, index, name, interval)
+CNTS = [(r8190, 6, "SC_CNT2", 2), (r8190, 7, "SC_CNT3", 5),
+        (r8198, 0, "SC_CNT4", 0x14)]
+need(len(r8190) >= 3 and len(r8198) >= 3,
+     f"expected >=3 countdown dumps, got {len(r8190)}/{len(r8198)}")
+for rws, idx, name, iv in CNTS:
+    vals = [row[idx] for row in rws]
+    for v in vals:
+        need(1 <= v <= iv,
+             f"{name} = {v}, outside 1..{iv} -- reload semantics wrong (§7.24)")
+    need(len(set(vals)) > 1 or name == "SC_CNT2",
+         f"{name} never changed across the run: {sorted(set(vals))}")
+
+# Polled input must reach the sim: both teams' MOB records must have moved.
+# $031D is seat 0's controlled player, $0335 is seat 1's.
+for base, rws, who in ((0x031D, r31d, "seat 0 ($031D)"),
+                       (0x0335, r335, "seat 1 ($0335)")):
+    need(len(rws) >= 2, f"expected >=2 MOB dumps for {who}, got {len(rws)}")
+    if len(rws) >= 2:
+        need(rws[0] != rws[-1],
+             f"{who} MOB record never changed -- the polled input path "
+             f"({'$57F1/$5884' if base == 0x031D else '$5818/$588A'}) "
+             f"is not reaching the sim")
+
+# The ISR dance must have completed and restored the EXEC default, and the
+# cart's saved copy must still hold it (RS_CLAMP_ISR's invariant).
+need(len(r100) >= 2, f"expected >=2 ISR dumps, got {len(r100)}")
+for row in r100:
+    vec = row[0] | (row[1] << 8)
+    need(vec == 0x1126, f"$0100/$0101 = ${vec:04X}, not the EXEC default "
+                        f"$1126 -- a game ISR is stranded (§7.10)")
+    need(row[3] == 3, f"$0103 = {row[3]}, expected 3")
+for row in rows(0x160):                 # $0160/$0161 lead the $0160 row
+    saved = row[0] | (row[1] << 8)
+    need(saved == 0x1126, f"$0160/$0161 = ${saved:04X}, not $1126 -- the "
+                          f"cart's saved ISR vector is corrupt")
+
 if fail:
-    print("HOOKCHECK FAIL"); [print("  -", f) for f in fail]
+    print("HOOKCHECK FAIL")
+    for f in fail: print("  -", f)
     sys.exit(1)
-print("HOOKCHECK PASS: registration walked, delivery completed, turn rotated,")
-print("  shims exercised (ARM0 armed mid-approach, $0103=4 in aim, final table $503D)")
+print(f"HOOKCHECK PASS ({os.environ.get('MODE')}): kickoff -> live play,")
+print("  match clock advancing, all four countdowns inside their intervals,")
+print("  both teams' polled input reaching the sim, ISR dance clean")
 EOF

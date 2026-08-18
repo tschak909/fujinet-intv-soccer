@@ -208,7 +208,66 @@ on it.
 
 ---
 
-## M1 — numbers
+## M1 — numbers (measured, hook build)
 
-_(pending: `$0103` pass length, measured tick rate from a two-point cycle
-sample in the built ROM, and the resulting delay budget)_
+Breakpoint on `MASTER_TICK` (`$6058`), consecutive cycle samples during live
+play:
+
+```
+2778624 2839996 2897908 2956699 3016566 3076323 3136059 3195643
+deltas:   61372   57912   58791   59867   59757   59736   59584
+```
+
+The first few are the transient after the forced-input exploration; the
+steady state converges on **59,736 cycles = exactly 4.000 NTSC frames
+(4 x 14,934) = 66.8 ms = 14.97 Hz**.
+
+```
+$0103 (EXEC pass length)   3        <- the EXEC's own count
+real frames per pass       4        <- MEASURED
+tick period                66.8 ms
+d = 3 costs                ~200 ms  (not the 150 ms a 20 Hz reading implies)
+```
+
+**The header's interval-1 entry is NOT 20 Hz on this cart.** `$0103` says 3
+frames, but the cart's scroll routine installs its own ISR body, and that
+body does not decrement `$0102`, so one whole frame per pass is invisible to
+the EXEC's pass accounting. Every delay-budget number has to come from the
+66.8 ms figure, not from the header (PORTING.md §2.1 exists for exactly this
+class of mistake).
+
+This also settles the `SARC Rx,2` flag-mapping question empirically, without
+appealing to the manual: **the dance costs exactly one extra frame**, so
+`$0166` is a 2-bit field whose bit 0 is the "pending" bit the `BC` spins on,
+not a 3-frame counter. A 3-frame counter would make the pass 6 frames; the
+measurement says 4.
+
+### Boot state confirmed (hook build, before any input)
+
+```
+$035D = $5869        handler table installed and live
+$0160/$0161 = $0026/$0011 = $1126     the EXEC default ISR, saved as expected
+$0100/$0101 = $1126                   not mid-dance at a mainline dump
+$0103 = 3
+$0174/$0175 = $2D/$00                 match clock parked at 45:00
+$0179 = $0002                         kickoff / restart hold
+$017A = $0001                         restart armed
+$015D-$0166 all zero                  scroll idle
+SC_CNT2/3/4 ($8196-$8198) cycling 1..2 / 3..5 / 4..$0D
+```
+
+The four virtualized countdowns cycle inside their intervals, so
+`SC_GAME_TICK` is dispatching all four original entries correctly.
+
+### Play starts, and what actually moves
+
+Forcing disc-north at the left port read (`b 1527`, §7.12) takes `$0179`
+from `$0002` to `$0004` and the match clock starts: 45:00 → 44:55 → 44:41.
+
+**Correction to the plan's destination-phase assertion.** The match clock is
+the reliable "real play happened" signal, not the scroll accumulator:
+`$015D-$015F` stayed at zero through both forced-input runs even while the
+clock advanced, so the pitch does not scroll merely because a player moves.
+Assert on `($0174, $0175) != ($2D, $00)`. Whether `$015D` ever leaves zero
+(and under what condition) is still open — it does not block the gate, but
+it does mean the scroll's role in the CRC/image is unproven so far.
