@@ -619,7 +619,51 @@ gate ladder while red.
 | `LEAVE_MODE=timeout make peerleft SERVER=c` | PASS — "CONNECTION LOST" (the console's own gate, not the server's PEER_LEFT) |
 | `make lobby SERVER=c` | PASS — host and guest; GO started seat=0 count=2 |
 | the same five with `SERVER=py` | PASS — identical verdicts, so `test/serverlib.sh` changed nothing |
+| `server_diff --proto 1` vs Baseball's `bbnet_server.py` | PASS — roster/pairing/relay/drops/framing byte-identical (35/26/101/29/23 records), ASan clean |
+| Baseball's OWN `test/run_rig.sh` against `intv-relay --proto 1` | PASS — 2 consoles NET_ACTIVE, tick 1547/1551, DIAG all zero, 24 CRC pairs, 0 mismatches |
 | `RELAY=py` vs `RELAY=c server/run_production.sh` | registration bodies byte-identical with real defaults (appkey 17, `TCP://fujinet.online:9109/`) |
+
+### Protocol v1 (`--proto 1`) — the other six games
+
+The first attempt to use the C relay for Baseball failed in the most confusing
+possible way: the console connected, and then nothing. The TCP connect
+succeeds, and the server drops the session on the HELLO
+(`drop ...: protocol version 1, want 2`), so from the couch it reads as a
+lobby nobody ever joins. **"Game-agnostic" was the wrong claim** — `--max-seats`
+generalises seat *count* within v2 and says nothing about protocol generation.
+
+v1 (Baseball, Auto Racing, NFL Football, Armor Battle, Utopia, Frog Bog) and
+v2 (Bowling, Soccer) differ throughout, not just in seat count:
+
+| | v1 | v2 |
+|---|---|---|
+| HELLO version byte | **never inspected** — `on_hello` reads `payload[1:]` and ignores `payload[0]` | must be 2 |
+| matchmaking | JOIN pairs and starts at once | JOIN builds a room; host GOes |
+| START body | `role seed_lo seed_hi delay opponent(8)` = 13 | `seat count seed lo/hi delay roster(32)` = 38 |
+| INPUT / CRC | 4 bytes, untagged | 5 bytes, seat-tagged |
+| CRC comparator | per-client logs; the second reporter POPS the partner's entry | per-room tick table, N-way |
+| CRC log line | `(%d pairs)`, and `match ended: %d CRC pairs verified` reads the **partner's** counter | `(%d rounds)` |
+| PEER_LEFT | empty payload | `seat(1) name(8)` |
+| LOBBY status | `0` idle / `1` busy | member count, bit7 unjoinable |
+| GO `$0F` | not a case in `handle()` → **drops the connection** as an unknown type | starts the match |
+
+`--proto` is a per-port flag and is deliberately never inferred from the
+HELLO: a relay serves one game per port, and a v1 console can never be paired
+with a v2 one, so guessing would turn a clean rejection into a corrupt match.
+All six v1 servers are within two cosmetic lines of Baseball's, so one
+implementation covers them.
+
+**The framing scenario is the tell.** Under `--proto 2` it diverges (the v2
+Python has no partial-frame guard); under `--proto 1` it passes byte-for-byte,
+because `bbnet_server.py:254` still has `if len(client.rx) < need: return`.
+That contrast is the cleanest available proof that the guard belongs there and
+the v2 room rewrite simply lost it.
+
+Evidence: `server_diff --proto 1` against Baseball's own `bbnet_server.py`
+passes all five scenarios byte-for-byte (35/26/101/29/23 records), ASan clean;
+and **Baseball's own `test/run_rig.sh`, pointed at `intv-relay --proto 1`,
+gives RIG PASS** — two consoles NET_ACTIVE, tick 1547/1551, DIAG all zero,
+24 CRC pairs, 0 mismatches.
 
 **Traps that cost time, for the next port.**
 
@@ -640,6 +684,15 @@ gate ladder while red.
   (`rename` shows the old name; `join:` shows the room including the joiner;
   `dissolved (host left)` shows the room with the host already removed).
   Reproduce them deliberately or the transcripts diverge.
+- v1's `log_crc` is not a smaller v2 `log_crc`. It is per-client with a
+  pop-from-the-partner comparator, so whoever reports *second* does the
+  comparison, and the agreed path bumps BOTH counters while testing only the
+  reporter's for the every-fourth line. Writing it as "v2 with the seat byte
+  removed" produces a server that never logs a CRC line at all.
+- Adding a helpful log line to the C is not free: the log format is a
+  contract, so the wrong-`--proto` warning had to become once-per-process and
+  get an explicit entry in `server_diff.py`'s `C_ONLY_LINES`, which reports
+  its own filter count so the list cannot grow unnoticed.
 - The differential harness must sync after **every** connect. Two connects in
   flight at once make the interleaving of `accept()` against the first
   client's readable data genuinely timing-dependent in both implementations —

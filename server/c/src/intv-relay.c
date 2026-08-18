@@ -51,7 +51,22 @@ enum {
     T_PONG  = 0x0D, T_ROOM  = 0x0E, T_GO    = 0x0F
 };
 
-#define PROTO_VER               2
+/* Two generations of this protocol are in service.
+ *
+ * v2 (PBA Bowling, NASL Soccer) is room-based: JOIN builds a room, the host
+ * sends GO, INPUT/CRC are seat-tagged, START carries a 4-slot roster.
+ * v1 (Baseball, Auto Racing, NFL Football, Armor Battle, Utopia, Frog Bog)
+ * pairs two players directly: JOIN starts the match at once, there is no ROOM
+ * or GO frame at all, INPUT/CRC are untagged, and START names one opponent.
+ *
+ * --proto selects one for the whole port.  It is deliberately NOT
+ * auto-detected per connection: a relay serves one game per port, and a v1
+ * console can never be paired with a v2 console, so guessing would only turn
+ * a clean rejection into a corrupt match.  Reference implementations are
+ * ../intv_relay_server.py (v2) and any sibling's server/bbnet_server.py (v1).
+ */
+#define PROTO_V1                1
+#define PROTO_V2                2
 #define DEFAULT_DELAY           3
 /* Roster slots ON THE WIRE.  A PROTOCOL constant, not a capacity. */
 #define ROSTER_SLOTS            4
@@ -72,6 +87,15 @@ enum {
 
 /* ---- types ------------------------------------------------------------- */
 
+/* v1 only: a client's own tick -> crc log.  The comparator pops from the
+ * PARTNER's log, so the two sides are per-client, not per-room the way v2
+ * does it.  One spare slot because the Python inserts before evicting. */
+typedef struct {
+    int      in_use;
+    uint16_t tick;
+    uint16_t crc;
+} crclog_t;
+
 typedef struct {
     int      in_use;
     int      fd;                    /* -1 once dropped                     */
@@ -87,6 +111,9 @@ typedef struct {
     double   connected_at;
     int      dead;                  /* set by drop(); guards late events     */
     uint32_t armed;                 /* current epoll event mask              */
+    crclog_t crclog[CRC_TICKS + 1]; /* v1 only                               */
+    int      ncrclog;               /* v1 only                               */
+    uint32_t crc_ok;                /* v1 only: matched pairs this match     */
 } client_t;
 
 typedef struct {
@@ -147,6 +174,7 @@ static int    g_port      = 9109;
 static int    g_delay     = DEFAULT_DELAY;
 static int    g_auto_go;
 static int    g_max_seats = 2;
+static int    g_proto     = PROTO_V2;
 static int    g_debug;
 static int    g_fixed_seed;
 
@@ -619,6 +647,24 @@ static void drop(int ci, const char *fmt, ...)
         rooms[ri].nmembers--;
     }
 
+    if (g_proto == PROTO_V1) {
+        /* v1 has no rooms: the partner is simply unlinked and told the peer
+         * left, with an EMPTY PEER_LEFT payload.  Note the Python reports the
+         * PARTNER's crc_ok, and does no lobby_update() on this path. */
+        int partner = rooms[ri].nmembers > 0 ? rooms[ri].members[0] : -1;
+
+        rooms[ri].nmembers = 0;
+        rooms[ri].used = 0;
+        if (partner >= 0) {
+            LOG_I("match ended: %u CRC pairs verified", clients[partner].crc_ok);
+            clients[partner].room = -1;
+            send_frame(partner, T_PEER_LEFT, NULL, 0);
+            LOG_I("%s back to lobby (peer left)", crepr(partner));
+        }
+        client_free(ci);
+        return;
+    }
+
     if (rooms[ri].started) {
         /* Any drop ends the match for everyone (user decision): name the
          * leaver, dissolve, all survivors back to the lobby. */
@@ -762,8 +808,25 @@ static void on_hello(int ci, const uint8_t *payload, size_t plen)
         drop(ci, "short hello");
         return;
     }
-    if (payload[0] != PROTO_VER) {
-        drop(ci, "protocol version %u, want %d", payload[0], PROTO_VER);
+    /* bbnet_server.py's on_hello ignores the version byte entirely -- it
+     * reads payload[1:] as the name and never looks at payload[0].  Matching
+     * that means --proto 1 accepts whatever the console sends, exactly as the
+     * reference does.  Only v2 validates. */
+    if (g_proto == PROTO_V2 && payload[0] != PROTO_V2) {
+        /* A v1 console connects fine and is then hung up on, which from the
+         * couch looks like "nobody ever joins".  Name the cause -- ONCE per
+         * process, both so a console retrying in a loop cannot spam the log
+         * and because this line is a deliberate addition to a log format that
+         * is otherwise a contract (tools/server_diff.py filters it by name
+         * and reports the count; see C_ONLY_LINES there). */
+        static int warned_v1;
+        if (payload[0] == PROTO_V1 && !warned_v1) {
+            warned_v1 = 1;
+            LOG_W("a protocol v1 console tried to connect and this port is "
+                  "running --proto 2.  Baseball, Auto Racing, NFL Football, "
+                  "Armor Battle, Utopia and Frog Bog need --proto 1.");
+        }
+        drop(ci, "protocol version %u, want %d", payload[0], PROTO_V2);
         return;
     }
     raw = payload + 1;
@@ -803,12 +866,15 @@ static void on_hello(int ci, const uint8_t *payload, size_t plen)
     on_list(ci);
 }
 
-/* LOBBY status byte: low 3 bits = room member count (1 = solo idle),
- * bit7 = unjoinable (match started or room full). */
+/* v2 LOBBY status byte: low 3 bits = room member count (1 = solo idle),
+ * bit7 = unjoinable (match started or room full).
+ * v1 is simply 0 = idle, 1 = busy (bbnet_server.py's `0 if c.idle else 1`). */
 static uint8_t status_byte(int ci)
 {
     int ri = clients[ci].room, n, busy;
 
+    if (g_proto == PROTO_V1)
+        return (uint8_t)(ri < 0 ? 0 : 1);
     if (ri < 0)
         return 1;
     n = rooms[ri].nmembers;
@@ -838,6 +904,7 @@ static void on_list(int ci)
 }
 
 static void start_room(int ri);
+static void start_pair(int host, int guest);
 
 static void on_join(int ci, const uint8_t *payload, size_t plen)
 {
@@ -851,7 +918,7 @@ static void on_join(int ci, const uint8_t *payload, size_t plen)
         return;
     }
     if (c->room >= 0)
-        return;                 /* already in a room; ignore crossed join */
+        return;                 /* already matched; ignore crossed join */
 
     n = rstrip_nul_space(payload, plen);
     if (n > 8) {
@@ -862,6 +929,19 @@ static void on_join(int ci, const uint8_t *payload, size_t plen)
     name[n] = '\0';
     ti = name_find(name);
     target = ti >= 0 ? by_name[ti].ci : -1;
+
+    if (g_proto == PROTO_V1) {
+        /* v1: `target is None or not target.idle or target is client` --
+         * idle means named and unpartnered.  There is no room to redirect
+         * into and no GO: the match starts here. */
+        if (target < 0 || target == ci || !clients[target].name[0] ||
+            clients[target].room >= 0) {
+            on_list(ci);        /* refresh; target gone or busy */
+            return;
+        }
+        start_pair(target, ci); /* the waiting player is host */
+        return;
+    }
 
     /* Joining ANY member of a forming room joins that room (the join
      * redirects to the room, not the individual) -- what the lobby's
@@ -924,13 +1004,133 @@ static void start_room(int ri)
     room_roster(ri, payload + 5);
 
     memcpy(mm, rooms[ri].members, sizeof mm);
-    LOG_I("match: room %s started, %d players (seed $%04X)",
-          rrepr(ri), nm, rooms[ri].seed);
     for (int seat = 0; seat < nm; seat++) {
         payload[0] = (uint8_t)seat;
         send_frame(mm[seat], T_START, payload, sizeof payload);
     }
+    /* Python logs AFTER the sends and re-evaluates the room repr and member
+     * count there, so a send that dropped a member is reflected in the line. */
+    LOG_I("match: room %s started, %d players (seed $%04X)",
+          rrepr(ri), rooms[ri].nmembers, rooms[ri].seed);
     lobby_update_count();
+}
+
+/* v1 pairing.  bbnet_server.py's on_join does all of this inline: allocate
+ * the seed, cross-link the pair, reset both CRC logs, send the host's START
+ * then the guest's, and log afterwards.  The host is the player who was
+ * already waiting (the JOIN target), which is also role 0 / left controller. */
+static void start_pair(int host, int guest)
+{
+    uint8_t payload[1 + 3 + 8];
+    uint16_t seed = next_seed();
+    int ri = room_alloc(host);
+
+    if (ri < 0) {               /* unreachable: MAX_ROOMS == MAX_CLIENTS/2 */
+        LOG_W("no room slots free; refusing join from %s", crepr(guest));
+        on_list(guest);
+        return;
+    }
+    rooms[ri].members[rooms[ri].nmembers++] = guest;
+    rooms[ri].started = 1;
+    rooms[ri].seed = seed;
+    clients[host].room = ri;
+    clients[guest].room = ri;
+
+    for (int i = 0; i < 2; i++) {
+        int m = rooms[ri].members[i];
+        memset(clients[m].crclog, 0, sizeof clients[m].crclog);
+        clients[m].ncrclog = 0;
+        clients[m].crc_ok = 0;
+    }
+
+    payload[1] = (uint8_t)(seed & 0xFF);
+    payload[2] = (uint8_t)(seed >> 8);
+    payload[3] = (uint8_t)g_delay;
+
+    payload[0] = 0;                             /* host: role 0 */
+    pad_name(payload + 4, clients[guest].name);
+    send_frame(host, T_START, payload, sizeof payload);
+
+    payload[0] = 1;                             /* guest: role 1 */
+    pad_name(payload + 4, clients[host].name);
+    send_frame(guest, T_START, payload, sizeof payload);
+
+    /* No lobby_update() here: bbnet_server.py's on_join has none, and it
+     * would be a no-op anyway (curplayers is len(by_name), which a pairing
+     * does not change). */
+    LOG_I("match: host %s vs guest %s (seed $%04X)",
+          crepr(host), crepr(guest), seed);
+}
+
+/* v1 CRC comparator.  Per-client logs, and the match is found by POPPING the
+ * partner's entry for this tick -- so whoever reports second does the
+ * comparison.  Mismatch names both clients; the agreed path bumps BOTH
+ * counters but tests the reporter's for the every-4th line. */
+static void log_crc_v1(int ci, const uint8_t *payload)
+{
+    client_t *c = &clients[ci];
+    int ri = c->room;
+    int partner = -1;
+    uint16_t tick = (uint16_t)(payload[0] | (payload[1] << 8));
+    uint16_t crc  = (uint16_t)(payload[2] | (payload[3] << 8));
+    crclog_t *slot = NULL;
+
+    for (int i = 0; i < rooms[ri].nmembers; i++)
+        if (rooms[ri].members[i] != ci)
+            partner = rooms[ri].members[i];
+    if (partner < 0)
+        return;
+
+    for (int i = 0; i <= CRC_TICKS; i++) {      /* partner.crc_log.pop(tick) */
+        crclog_t *e = &clients[partner].crclog[i];
+        if (e->in_use && e->tick == tick) {
+            e->in_use = 0;
+            clients[partner].ncrclog--;
+            if (e->crc != crc) {
+                LOG_W("CRC MISMATCH tick %u: %s=$%04X %s=$%04X",
+                      tick, crepr(ci), crc, crepr(partner), e->crc);
+            } else {
+                c->crc_ok++;
+                clients[partner].crc_ok++;
+                if (c->crc_ok % 4 == 0)
+                    LOG_I("crc ok through tick %u (%u pairs)", tick, c->crc_ok);
+            }
+            return;
+        }
+    }
+
+    /* No partner entry: record our own.  client.crc_log[tick] = crc is an
+     * insert-or-replace, and the >64 eviction runs after the insert. */
+    for (int i = 0; i <= CRC_TICKS; i++)
+        if (c->crclog[i].in_use && c->crclog[i].tick == tick) {
+            slot = &c->crclog[i];
+            break;
+        }
+    if (!slot) {
+        for (int i = 0; i <= CRC_TICKS; i++)
+            if (!c->crclog[i].in_use) {
+                slot = &c->crclog[i];
+                slot->in_use = 1;
+                slot->tick = tick;
+                c->ncrclog++;
+                break;
+            }
+        if (!slot)
+            return;                             /* unreachable */
+    }
+    slot->crc = crc;
+
+    if (c->ncrclog > CRC_TICKS) {
+        crclog_t *lowest = NULL;
+        for (int i = 0; i <= CRC_TICKS; i++)
+            if (c->crclog[i].in_use &&
+                (!lowest || c->crclog[i].tick < lowest->tick))
+                lowest = &c->crclog[i];
+        if (lowest) {
+            lowest->in_use = 0;
+            c->ncrclog--;
+        }
+    }
 }
 
 static void log_crc(int ci, const uint8_t *payload)
@@ -1057,8 +1257,13 @@ static void handle(int ci, uint8_t ftype, const uint8_t *payload, size_t plen)
 
         if (ri < 0 || !rooms[ri].started)
             return;             /* match just ended; console hasn't noticed */
-        if (ftype == T_CRC && plen == 5)
-            log_crc(ci, payload);
+        /* v1 CRC frames are untagged and one byte shorter. */
+        if (ftype == T_CRC && plen == (g_proto == PROTO_V1 ? 4u : 5u)) {
+            if (g_proto == PROTO_V1)
+                log_crc_v1(ci, payload);
+            else
+                log_crc(ci, payload);
+        }
         n = frame_build(buf, ftype, payload, plen);
         nm = rooms[ri].nmembers;
         memcpy(mm, rooms[ri].members, sizeof mm);
@@ -1071,7 +1276,14 @@ static void handle(int ci, uint8_t ftype, const uint8_t *payload, size_t plen)
     case T_HELLO: on_hello(ci, payload, plen); break;
     case T_LIST:  on_list(ci);                 break;
     case T_JOIN:  on_join(ci, payload, plen);  break;
-    case T_GO:    on_go(ci);                   break;
+    case T_GO:
+        /* GO does not exist in v1 -- bbnet_server.py's handle() has no case
+         * for it, so it falls through to the unknown-type drop. */
+        if (g_proto == PROTO_V1)
+            drop(ci, "unknown type $%02X", ftype);
+        else
+            on_go(ci);
+        break;
     case T_BYE:   drop(ci, "bye");             break;
     case T_PING:  send_frame(ci, T_PONG, NULL, 0); break;
     default:      drop(ci, "unknown type $%02X", ftype); break;
@@ -1097,7 +1309,11 @@ static void usage(FILE *f)
     fprintf(f,
 "usage: intv-relay [options]\n"
 "  --port N                 listen port (default 9109)\n"
-"  --max-seats N            room capacity, 2..%d (default 2)\n"
+"  --proto N                wire protocol: 2 = rooms/GO (Bowling, Soccer),\n"
+"                           1 = direct pairing (Baseball, Auto Racing, NFL\n"
+"                           Football, Armor Battle, Utopia, Frog Bog).\n"
+"                           Default 2.\n"
+"  --max-seats N            room capacity, 2..%d (default 2; v1 is always 2)\n"
 "  --game-name S            game name for the FujiNet Lobby registration\n"
 "  --server-name S          server name for the FujiNet Lobby registration\n"
 "  --delay N                lockstep input delay in game ticks (default %d)\n"
@@ -1172,6 +1388,8 @@ int main(int argc, char **argv)
             return 0;
         } else if (!strcmp(flag, "--port")) {
             NEEDVAL(); g_port = atoi(val);
+        } else if (!strcmp(flag, "--proto")) {
+            NEEDVAL(); g_proto = atoi(val);
         } else if (!strcmp(flag, "--max-seats")) {
             NEEDVAL(); g_max_seats = atoi(val);
         } else if (!strcmp(flag, "--game-name")) {
@@ -1208,6 +1426,15 @@ int main(int argc, char **argv)
 #undef NEEDVAL
     }
 
+    if (g_proto != PROTO_V1 && g_proto != PROTO_V2) {
+        fprintf(stderr, "--proto must be 1 or 2\n");
+        return 2;
+    }
+    if (g_proto == PROTO_V1 && g_max_seats != 2) {
+        fprintf(stderr, "--proto 1 pairs exactly two players; "
+                        "--max-seats %d is meaningless there\n", g_max_seats);
+        return 2;
+    }
     if (g_max_seats < 2 || g_max_seats > MAX_SEATS_CAP) {
         fprintf(stderr, "--max-seats must be 2..%d (the wire roster is %d "
                         "slots wide)\n", MAX_SEATS_CAP, ROSTER_SLOTS);
@@ -1220,6 +1447,11 @@ int main(int argc, char **argv)
     if (g_fixed_seed < 0 || g_fixed_seed > 0xFFFF) {
         fprintf(stderr, "--fixed-seed must be 1..65535\n");
         return 2;
+    }
+    if (g_proto == PROTO_V1 && g_auto_go) {
+        LOG_W("--auto-go has no meaning with --proto 1: a v1 JOIN starts the "
+              "match immediately.  Ignoring it.");
+        g_auto_go = 0;
     }
     /* Python has no upper clamp here, so --auto-go 5 --max-seats 4 silently
      * never fires.  Clamp and say so. */

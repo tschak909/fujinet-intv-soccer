@@ -90,9 +90,26 @@ The server (`server/intv_relay_server.py`) is protocol v2 (seat-tagged,
 rooms); `MAX_SEATS` is room capacity (2) while `ROSTER_SLOTS` stays 4 because
 the client pins START at 38 bytes.
 
-There are now **two** servers. The Python is canonical; `server/c/` is a
-game-agnostic C port (`--max-seats` covers Soccer's 2 and Bowling's 4) that
-holds the same load in 2.9 MB RSS instead of 27.1 MB and links only libc.
+There are now **two** servers. The Python is canonical; `server/c/` is a C port
+that holds the same load in 2.9 MB RSS instead of 27.1 MB and links only libc.
+It covers **every** game across both protocol generations:
+
+- `--proto 2` (default), `--max-seats 2|4` — Soccer, Bowling. Reference:
+  `server/intv_relay_server.py`.
+- `--proto 1` — Baseball, Auto Racing, NFL Football, Armor Battle, Utopia,
+  Frog Bog. Reference: any of those repos' `server/bbnet_server.py` (all six
+  are within two cosmetic lines of each other).
+
+v1 is a different wire format, not a seat count: untagged 4-byte INPUT/CRC,
+13-byte START naming one opponent, JOIN starts the match with no ROOM/GO (GO
+is an unknown type and drops the connection), empty PEER_LEFT, LOBBY status
+0/1, per-client CRC logs that the *second* reporter pops from the partner, and
+**HELLO's version byte is not checked at all**. `--proto` is never inferred
+from the HELLO: one game per port, and pairing a v1 console with a v2 one
+would turn a clean rejection into a corrupt match. Running the wrong one is
+silent from the couch — the console connects, then gets dropped — so the C
+says so in the log once per process.
+
 Rules for touching either:
 
 - `SERVER=py` (default) / `SERVER=c` selects the implementation in every gate,
@@ -102,10 +119,20 @@ Rules for touching either:
   byte across five scenarios. Two implementations only stay in sync if the
   diff between them is mechanical — that is why the C keeps the Python's
   function names and their order in the file.
-- The `framing` scenario is EXPECTED to diverge and is reported, not failed:
-  `intv_relay_server.py:333-348` is missing the partial-frame guard that every
-  pre-v2 sibling has, so dribbled frames kill a Python connection. The C fixes
-  it. `--strict` fails on it if you ever repair the Python.
+- v1 has its own differential, opt-in because the oracle is in a sibling repo:
+  `tools/server_diff.py --proto 1 --python-server
+  ../intv-baseball-experiment/server/bbnet_server.py`. Re-run it after ANY
+  edit to the shared paths, not just the v1 ones.
+- Under `--proto 2` the `framing` scenario is EXPECTED to diverge and is
+  reported, not failed: `intv_relay_server.py:333-348` is missing the
+  partial-frame guard, so dribbled frames kill a Python connection. Under
+  `--proto 1` that same scenario PASSES, because the v1 servers still have the
+  guard — that contrast is the proof the v2 rewrite dropped it. `--strict`
+  fails on the v2 divergence if you ever repair the Python.
+- `tools/server_diff.py` has a `C_ONLY_LINES` list: log lines the C emits with
+  no Python equivalent. It currently holds exactly one (the wrong-`--proto`
+  warning) and every run prints how many lines it filtered, so it cannot grow
+  unnoticed. Adding to it is a last resort.
 - The log lines are a contract (`run_rig.sh`, `run_m4.sh` and
   `bbnet_client_sim.py` grep them), including four `%r`-evaluation-order
   quirks the C reproduces on purpose — see `server/c/README.md`.

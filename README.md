@@ -77,8 +77,11 @@ relay is mandatory — there is no listener or NAT story). Production runs use
 
 Assignments: relay port **9109**, Lobby appkey **17**, maxplayers **2**.
 
-`server/c/` is a C port of the same protocol, **game-agnostic** — `--max-seats`
-serves Soccer's 2 and Bowling's 4 from one build. It exists for footprint: it
+`server/c/` is a C port covering **every** game in the series: `--proto 2`
+with `--max-seats 2|4` for Soccer and Bowling, `--proto 1` for the six earlier
+ports (Baseball, Auto Racing, NFL Football, Armor Battle, Utopia, Frog Bog),
+whose wire format is different throughout — untagged INPUT/CRC, a 13-byte
+START, and JOIN starting the match with no ROOM/GO. It exists for footprint: it
 holds the same load in **2.9 MB RSS against the Python's 27.1 MB**
 (`test/run_soak.sh`), links nothing but libc and pthreads, and fixes a real
 defect — the v2 rewrite dropped the partial-frame guard that every pre-v2
@@ -89,7 +92,15 @@ claim to.
 The Python stays canonical. `make server-diff` drives both through identical
 scripted scenarios and compares every received frame and log line byte for
 byte; the gates select an implementation with `SERVER=py` (default) or
-`SERVER=c`. See `server/c/README.md`.
+`SERVER=c`. The v1 differential is opt-in, since its oracle lives in a sibling
+repo:
+
+```sh
+tools/server_diff.py --proto 1 \
+    --python-server ../intv-baseball-experiment/server/bbnet_server.py
+```
+
+See `server/c/README.md`.
 
 ## Status
 
@@ -109,7 +120,8 @@ Every automated gate passes.
 | `m4` | **pass** — fault detected and repaired; both the quiescent branch (`QUIESCE=1`) and the cap branch exercised |
 | `peerleft` | **pass** — clean and timeout branches |
 | `rom` | built — `N:TCP://fujinet.online:9109/` |
-| `server-diff` | **pass** — 5 scenarios byte-identical py vs c; `framing` diverges by design (see below) |
+| `server-diff` (v2) | **pass** — 5 scenarios byte-identical py vs c; `framing` diverges by design (see below) |
+| `server-diff --proto 1` | **pass** — all 5 scenarios byte-identical against Baseball's `bbnet_server.py`, `framing` included |
 | `bbnet_client_sim` | **pass** — `SEATS=2` against both servers, `SEATS=4` against the C |
 | `test_lobby_pub` | **pass** — both servers; the C body is byte-identical to `json.dumps` |
 | `soak` | **pass** — 2.9 MB vs 27.1 MB RSS, no growth in either |
@@ -119,7 +131,8 @@ The console gates (`lobby`, `rig`, `m4` ×2, `peerleft` ×2) were run against
 
 ### What is NOT proven
 
-Two things need a human at the console, and neither should be assumed:
+Two things need a human at the console, and a third is a known open defect.
+None should be assumed away:
 
 1. **Hardware play.** No two-PiRTO-II session has been run. The images
    exist and every emulated gate is green, but that is not the same thing.
